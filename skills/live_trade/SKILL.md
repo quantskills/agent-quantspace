@@ -230,15 +230,17 @@ symbol, and a symbol that source does not cover is an error (a LOF with
 `--intraday-source etf=akshare,future=tqsdk`; the rest keep their default. A
 minute strategy with several sources waits as long as its slowest one.
 
-Why 5 seconds for PandaData: measured on 2026-12-25 on 35 stocks, ETFs and
-futures, new 1-minute and 5-minute bars were there 1 to 9 seconds after their end,
-half of them within 4, polling included, and none of 577 changed in the minutes
-after. It only posts finished bars, so a bar that is there is final; one that is
-not makes the run `stale` and the next check asks again. Now and then PandaData
-leaves a request unanswered, and the SDK alone would wait up to 5000 seconds: a
-live run gives a request 15 seconds and sends it up to three times. A run that
-still gets no answer is `stale`, says so, and is retried and alerted like any late
-data.
+Why 5 seconds for PandaData: polled from 13:30 to 14:15 on 2026-12-25 on 35
+stocks, ETFs and futures, new 1-minute and 5-minute bars were there 1 to 10
+seconds after their end, half of them within about 3, and none of 1882 changed
+afterwards. It only posts finished bars, so a bar that is there is used; one that
+is not makes the run `stale` and the next check asks again. The 15:00 bar is
+slower: about 20 seconds for stocks and ETFs, and two of ten futures (M2705,
+I2705) had their 15:00 volume raised 206 seconds later, prices unchanged. About
+one request in a hundred got no answer within 6 seconds, and the SDK alone would
+wait up to 5000: a live run gives a request 15 seconds and sends it up to three
+times. A run that still gets no answer is `stale`, says so, and is retried and
+alerted like any late data.
 
 PandaData serves `1m`, `5m`, `15m` and `60m`. There is no `30m` strategy, whatever the
 source, because its history would have to come from PandaData too.

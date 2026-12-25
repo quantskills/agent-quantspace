@@ -17,10 +17,10 @@ A workflow loads its bars with :func:`load_daily_bars` and hands
 Where today's 1-minute bars come from is decided symbol by symbol
 (:func:`skills.ingest.intraday.resolve_sources`): PandaData for stocks, ETFs and futures,
 Sina for LOFs, unless the run or the workflow names a source. A fund's ex-date is read from
-Sina's quote whatever the source (:func:`_fund_pre_closes`); stocks and futures never ask Sina
-by default. PandaData has a bar for every
-minute, so its 14:50 bar is simply waited for. Sina leaves out minutes without trades and,
-for futures, the night session's opening auction and part of the volume.
+Sina's quote whatever the source (:func:`_fund_pre_closes`); stocks and futures never ask
+Sina by default. PandaData has a bar for every minute, so its 14:50 bar is simply waited
+for. Sina leaves out minutes without trades and, for futures, the night session's opening
+auction and part of the volume.
 """
 
 from __future__ import annotations

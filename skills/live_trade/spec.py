@@ -14,8 +14,8 @@ from .contracts import is_futures_symbol
 from .ledger import validate_strategy_id
 
 Asset = Literal["stock", "fund", "future"]
-# Seconds after a bar ends before it is used, by source. PandaData posts a finished bar two
-# to four seconds after its end and does not change it; Sina keeps revising a bar for tens
+# Seconds after a bar ends before it is used, by source. PandaData posts a finished bar a
+# few seconds after its end, later ones are retried, and rarely changes it; Sina keeps revising a bar for tens
 # of seconds; a TqSdk bar is built from ticks and final once the next tick is in.
 DEFAULT_BAR_DELAY = {"pandadata": 5, "akshare": 40, "tqsdk": 3}
 
