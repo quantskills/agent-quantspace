@@ -302,6 +302,25 @@ def test_tick_logs_bars_past_their_deadline_and_alerts_once(tmp_path, http, monk
     assert len(http.sent) == 1 and "missed" in http.sent[0]["body"]
 
 
+def test_the_missed_alert_says_what_the_bar_was_waiting_for(tmp_path, http, monkeypatch):
+    from skills.live_trade.scheduler import tick
+
+    from .conftest import FEISHU
+
+    monkeypatch.setenv("QS_NOTIFY_FEISHU", FEISHU)
+    job = _minute_job(tmp_path)
+    bar = datetime(2026, 11, 20, 21, 5)
+    RunLog("rb_demo", tmp_path).record(bar, "stale", "PandaData 没有按时回应")
+
+    tick(job, datetime(2026, 11, 20, 21, 11), data_root=tmp_path, runner=FakeRunner())
+
+    (message,) = http.sent
+    assert (
+        "没有运行成功的原因：PandaData 没有按时回应"
+        in json.loads(message["body"])["content"]["text"]
+    )
+
+
 def test_tick_alerts_a_crashed_bar_once(tmp_path, http, monkeypatch):
     from skills.live_trade.scheduler import tick
 

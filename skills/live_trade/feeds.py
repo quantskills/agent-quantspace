@@ -5,8 +5,8 @@ Each trading day starts with :meth:`MinuteFeed.refresh`, before the session open
 trading day's dominant contracts; stocks and funds the next morning). It reloads the whole
 warm-up window from PandaData, which replaces the intraday bars of the day before, and
 compares the two first. During the session :meth:`MinuteFeed.update` appends today's
-finished bars from the spec's ``intraday_source``: AKShare (Sina, the default) or bars
-built from TqSdk ticks (futures only). Both write one file per symbol in the research store layout
+finished bars from each symbol's source (``LiveSpec.sources``: PandaData by default, Sina
+for LOFs; Sina or TqSdk when chosen). Both write one file per symbol in the research store layout
 under ``<data_root>/live/<strategy_id>/market/<frequency>/``; the ``source`` column says
 where each bar came from.
 
@@ -136,19 +136,20 @@ def _write_json(path: Path, payload: dict) -> None:
 class BarComparison:
     """Intraday bars of one symbol and trading day against PandaData's bars for the same day.
 
-    The ``akshare_*`` fields hold the intraday source's numbers whichever it was; ``source``
-    names it (the ``source`` column of the stored bars, such as ``akshare_sina``).
+    ``source`` names where the intraday bars came from (the ``source`` column of the stored
+    bars): ``pandadata_intraday`` compares PandaData's bars as fetched during the session
+    with the ones it serves after the close.
     """
 
     symbol: str
     trading_date: str
     pandadata_bars: int
-    akshare_bars: int
+    intraday_bars: int
     compared: int
-    missing_in_akshare: int
+    missing_in_intraday: int
     close_differs: int
     max_close_diff: float
-    volume_akshare: float
+    volume_intraday: float
     volume_pandadata: float
     source: str = ""
 
@@ -162,13 +163,18 @@ class RefreshReport:
 
 @dataclass(frozen=True)
 class UpdateReport:
-    """Today's bars appended from the intraday source."""
+    """Today's bars appended from the intraday sources.
+
+    ``errors`` are symbols whose source failed, ``unanswered`` those whose request got no
+    answer in time (:class:`~skills.ingest.intraday.IntradayBars`).
+    """
 
     as_of: str
     latest: dict[str, str | None]
     added: dict[str, int]
     rewritten: dict[str, int]
     errors: dict[str, str]
+    unanswered: dict[str, str] = field(default_factory=dict)
 
 
 class MinuteFeed:
@@ -340,12 +346,12 @@ class MinuteFeed:
                     symbol=symbol,
                     trading_date=str(day),
                     pandadata_bars=len(theirs),
-                    akshare_bars=len(group),
+                    intraday_bars=len(group),
                     compared=len(common),
-                    missing_in_akshare=len(theirs.index.difference(group.index)),
+                    missing_in_intraday=len(theirs.index.difference(group.index)),
                     close_differs=int((diff > 1e-9).sum()),
                     max_close_diff=float(diff.max()) if len(diff) else 0.0,
-                    volume_akshare=float(group["volume"].sum()),
+                    volume_intraday=float(group["volume"].sum()),
                     volume_pandadata=float(theirs["volume"].sum()),
                     source="+".join(sorted(set(group["source"].astype(str)))),
                 )
@@ -420,26 +426,24 @@ class MinuteFeed:
         return RefreshReport(state=state, rows=rows, comparisons=comparisons)
 
     # ------------------------------------------------------------------ update
-    def _fetch(self, contracts: list[str], schedule: set[datetime], now: datetime):
-        """Today's finished bars of ``contracts`` from the spec's intraday source."""
-        if self.spec.intraday_source == "tqsdk":
-            from skills.ingest.tqsdk_bars import connect, fetch_tq_bars
+    def _fetch(self, state: FeedState, now: datetime):
+        """Today's finished bars of the traded contracts, each from its symbol's source."""
+        from skills.ingest.intraday import fetch_bars
 
-            return fetch_tq_bars(
-                contracts,
-                self.spec.frequency,
-                now=now,
-                bar_ends=sorted(schedule),
-                connector=self.tqsdk or connect,
-            )
-        from skills.ingest.akshare_bars import fetch_intraday_bars
-
-        return fetch_intraday_bars(
-            contracts, self.spec.frequency, now=now, pause=self.pause, akshare=self.akshare
+        return fetch_bars(
+            {state.contracts[symbol]: source for symbol, source in self.spec.sources.items()},
+            self.spec.frequency,
+            now=now,
+            trading_date=state.day,
+            bar_ends=state.schedule,
+            client=self.client,
+            akshare=self.akshare,
+            tqsdk=self.tqsdk,
+            pause=self.pause,
         )
 
     def update(self, now: datetime) -> UpdateReport:
-        """Append today's finished bars from the intraday source; errors are per symbol."""
+        """Append today's finished bars from the intraday sources; errors are per symbol."""
         state = self.state()
         schedule = set(state.schedule)
         if not schedule or now < min(schedule) - timedelta(hours=1):
@@ -448,8 +452,7 @@ class MinuteFeed:
             )
         if now > max(schedule) + timedelta(hours=12):
             raise FeedNotReady(f"the last refresh was for {state.trading_date}; refresh again")
-        wanted = sorted(set(state.contracts.values()))
-        result = self._fetch(wanted, schedule, now)
+        result = self._fetch(state, now)
         latest, added, rewritten, errors = {}, {}, {}, {}
         for item in self.spec.instruments:
             contract = state.contracts[item.symbol]
@@ -492,6 +495,11 @@ class MinuteFeed:
             added=added,
             rewritten=rewritten,
             errors=errors,
+            unanswered={
+                symbol: result.unanswered[contract]
+                for symbol, contract in state.contracts.items()
+                if contract in result.unanswered
+            },
         )
 
     def _latest(self, symbol: str) -> str | None:

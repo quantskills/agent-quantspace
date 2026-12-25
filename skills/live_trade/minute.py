@@ -150,8 +150,10 @@ def run_bar(
         previous = runs.get(bar) or {}
         return RunOutcome(spec.strategy_id, label, "done", previous.get("status", ""))
     if now >= bar + timedelta(seconds=state.deadline_seconds):
+        detail = f"截止时刻 {bar + timedelta(seconds=state.deadline_seconds):%H:%M:%S}"
+        waited = (runs.get(bar) or {}).get("detail")
         return finish(
-            "missed", f"截止时刻 {bar + timedelta(seconds=state.deadline_seconds):%H:%M:%S}"
+            "missed", f"{detail}；最后一次没有运行成功的原因：{waited}" if waited else detail
         )
     try:
         update = feed.update(now)
@@ -165,6 +167,9 @@ def run_bar(
                 symbol: update.errors[symbol] for symbol in lagging if symbol in update.errors
             }
             detail = "；".join(f"{symbol} 最新 K 线 {latest}" for symbol, latest in lagging.items())
+            silent = [text for symbol, text in update.unanswered.items() if symbol in lagging]
+            if silent:
+                detail += f"；PandaData 没有按时回应：{silent[0]}"
             if failed:
                 detail += "；" + "；".join(f"{symbol}: {text}" for symbol, text in failed.items())
                 return finish("source_error", detail)

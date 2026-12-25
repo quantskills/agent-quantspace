@@ -7,8 +7,9 @@ Run by ``qs live-trade serve`` at 14:51 (retried at 14:53 and 14:55) or by hand:
 
 The signal and the trade use the 14:50 price as today's close
 (:mod:`skills.live_trade.daily`): PandaData backward-adjusted closes up to yesterday, the
-same series as the ``1d_adj`` research data, plus today's Sina 14:50 price times today's
-factor. Target units use unadjusted prices. With ``--write`` the closes are kept under
+same series as the ``1d_adj`` research data, plus today's 14:50 price times today's
+factor. The 14:50 prices of the 16 ETFs come from PandaData and those of the LOFs 501018.SH
+and 164824.SZ from Sina, which PandaData does not cover. Target units use unadjusted prices. With ``--write`` the closes are kept under
 ``<data_root>/live/<strategy>/market/``; research data under ``data/market/`` is never
 touched. The matching backtest trades at the signal day's close (``trade_at="close"``,
 ``signal_lag=0``).

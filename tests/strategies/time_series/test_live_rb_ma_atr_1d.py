@@ -1,4 +1,4 @@
-"""The daily rebar MA/ATR live workflow at 14:50, offline on fake PandaData and Sina."""
+"""The daily rebar MA/ATR live workflow at 14:50, offline on a fake PandaData, the only source it asks."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from skills.live_trade.history import daily_bars
 from skills.live_trade.workflow import replay_mismatches
 from strategies.time_series.rules import ma_reversion_atr_stop_weights
 from strategies.time_series.workflows import live_rb_ma_atr_1d as workflow
-from tests.skills.live_trade.fakes import DAYS, FRIDAY, MONDAY, FakePandaData, FakeSina
+from tests.skills.live_trade.fakes import (
+    DAYS,
+    FRIDAY,
+    MONDAY,
+    FakePandaData,
+    forbid_other_sources,
+)
 
 AT = datetime(2026, 11, 23, 14, 50)
 # Monday's 1-minute bars: Friday night belongs to Monday's trading day.
@@ -37,13 +43,11 @@ def _client() -> FakePandaData:
 @pytest.fixture
 def client(monkeypatch):
     import skills.ingest
-    import skills.ingest.akshare_bars
 
     fake = _client()
-    sina = FakeSina()
-    sina.add("RB2701", (datetime(2026, 11, 20, 14, 50), 2990.0), *MONDAY_BARS)
+    forbid_other_sources(monkeypatch)
+    fake.add("RB2701.SHF", (datetime(2026, 11, 20, 14, 50), 2990.0), *MONDAY_BARS)
     monkeypatch.setattr(skills.ingest, "PandaDataClient", lambda: fake)
-    monkeypatch.setattr(skills.ingest.akshare_bars, "_load_akshare", lambda: sina)
     monkeypatch.setattr("skills.live_trade.daily._now", lambda: datetime(2026, 11, 23, 14, 51))
     return fake
 
@@ -70,7 +74,7 @@ def test_todays_bar_is_the_1_minute_bars_up_to_1450(client, tmp_path):
     assert inputs.multipliers == {workflow.SYMBOL: 10.0}
     saved = pd.read_parquet(tmp_path / "market" / "bars.parquet")
     today = saved.loc[(workflow.SYMBOL, pd.Timestamp(MONDAY))]
-    # FakeSina bars: open = close, high = close + 1, low = close - 1, volume 50.
+    # The fake's bars: open = close, high = close + 1, low = close - 1, volume 50.
     assert today.to_dict() == {
         "open": 3005.0,  # Friday 21:01, the first bar of Monday's trading day
         "high": 3021.0,

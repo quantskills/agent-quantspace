@@ -54,7 +54,7 @@ flowchart TD
 ```text
 quantspace/
   skills/                 可复用能力
-    ingest/               获取数据：默认 PandaData 客户端和符号转换；盘中分钟线经 AKShare（新浪）
+    ingest/               获取数据：默认 PandaData 客户端和符号转换；盘中分钟线默认取自 PandaData，LOF 取自新浪
     store/                本地 Parquet 存储、DuckDB 查询和产物管理
     compute/              策略无关的指标、标签、工具与 Factor wrapper
     strategy/             通用策略契约、选取类型与目标权重 helper
@@ -80,7 +80,7 @@ Skills 是 AI 开发策略前应该优先调用的公共能力。
 
 | Skill | 主要导入 | 用途 |
 |---|---|---|
-| `ingest` | `from skills.ingest import PandaDataClient` | 获取数据、默认 PandaData 接入、符号转换；盘中当天分钟线经 AKShare（新浪） |
+| `ingest` | `from skills.ingest import PandaDataClient` | 获取数据、默认 PandaData 接入、符号转换；盘中当天分钟线默认取自 PandaData，LOF 取自新浪（AKShare） |
 | `store` | `from skills.store.data_manager import DataManager` | 市场数据、因子、回测、模型元数据 |
 | `compute` | `from skills.compute.indicators import trend_score` | 策略无关的 OHLCV 指标、标签、工具与 `Factor` wrapper |
 | `strategy` | `from skills.strategy import StrategyResult` | 通用策略契约、选取类型与横截面/时序目标权重 helper |
@@ -123,6 +123,7 @@ uv sync --extra ml          # 可选 ML 辅助模块（scikit-learn、XGBoost）
 uv sync --extra query       # 可选 DuckDB 查询能力
 uv sync --extra report      # Jinja2 与报告图表
 uv sync --extra live        # Apprise、requests 和 APScheduler，用于 IM 推送和定时运行
+uv sync --extra akshare     # 新浪行情（LOF 的盘中分钟线，或自选新浪时）
 uv sync --extra tqsdk       # TqSdk 免费期货实时行情和 K 线（需快期账户）
 ```
 

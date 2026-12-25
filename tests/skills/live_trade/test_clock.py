@@ -178,8 +178,8 @@ def _spec(*instruments, **options) -> LiveSpec:
 def test_spec_defaults_and_checks():
     spec = _spec(Instrument(symbol="510300.SH", asset="fund"))
     assert (spec.delay_seconds, spec.deadline, spec.adjust, spec.futures, spec.symbols) == (
-        40,
-        340,
+        5,
+        305,
         "post",
         False,
         ["510300.SH"],
@@ -188,7 +188,7 @@ def test_spec_defaults_and_checks():
         _spec(Instrument(symbol="RB2701.SHF", asset="future"), deadline_seconds=90).deadline == 90
     )
     # The default deadline is the moment the next bar becomes ready.
-    assert _spec(Instrument(symbol="510300.SH", asset="fund"), frequency="1m").deadline == 100
+    assert _spec(Instrument(symbol="510300.SH", asset="fund"), frequency="1m").deadline == 65
     with pytest.raises(ValidationError, match="either futures"):
         _spec(
             Instrument(symbol="510300.SH", asset="fund"),
@@ -210,14 +210,25 @@ def test_spec_defaults_and_checks():
         _spec(Instrument(symbol="510300.SH", asset="fund"), strategy_id="../x")
 
 
-def test_spec_source_sets_the_default_delay_and_covers_futures_only():
+def test_spec_source_sets_the_default_delay_and_refuses_what_it_lacks():
     rebar = Instrument(symbol="RB_DOMINANT.SHF", asset="future")
-    sina, tq = _spec(rebar), _spec(rebar, intraday_source="tqsdk")
-    assert (sina.intraday_source, sina.delay_seconds, sina.deadline) == ("akshare", 40, 340)
+    panda = _spec(rebar)
+    sina, tq = panda.with_source("akshare"), _spec(rebar, intraday_source="tqsdk")
+    assert panda.sources == {"RB_DOMINANT.SHF": "pandadata"}
+    assert (panda.delay_seconds, panda.deadline) == (5, 305)
+    assert (sina.delay_seconds, sina.deadline) == (40, 340)
     assert (tq.delay_seconds, tq.deadline) == (3, 303)
     assert _spec(rebar, intraday_source="tqsdk", bar_delay_seconds=8).delay_seconds == 8
     assert sina.with_source("tqsdk") == tq
-    with pytest.raises(ValidationError, match="futures only"):
+    with pytest.raises(ValidationError, match="tqsdk has no intraday bars of ETFs"):
         _spec(Instrument(symbol="510300.SH", asset="fund"), intraday_source="tqsdk")
-    with pytest.raises(ValidationError, match="futures only"):
-        _spec(Instrument(symbol="510300.SH", asset="fund")).with_source("tqsdk")
+    lof = Instrument(symbol="501018.SH", asset="fund")
+    assert _spec(lof).sources == {"501018.SH": "akshare"} and _spec(lof).delay_seconds == 40
+    with pytest.raises(ValidationError, match="pandadata has no intraday bars of LOFs.*501018.SH"):
+        _spec(lof).with_source("pandadata")
+
+
+def test_there_is_no_30m_strategy():
+    """PandaData, where the history comes from, serves no 30-minute bars."""
+    with pytest.raises(ValidationError, match="frequency"):
+        _spec(Instrument(symbol="510300.SH", asset="fund"), frequency="30m")

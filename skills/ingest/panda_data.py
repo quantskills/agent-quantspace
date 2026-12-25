@@ -21,6 +21,8 @@ returned ``symbol`` columns are kept as PandaData returns them.
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -66,6 +68,34 @@ def _endpoint(table: dict[str, dict[str, str]], asset: str, adjust: str, kind: s
     return methods[adjust]
 
 
+# Live runs give a request this long and send it again this often. The SDK itself waits up to
+# 5000 seconds for a server that has gone silent, far longer than a live run has: on
+# 2026-12-25 several requests in a few hundred never got an answer, while a normal one takes
+# under a second and the next one answered at once.
+LIVE_REQUEST_SECONDS = 15.0
+LIVE_ATTEMPTS = 3
+
+
+def _within(seconds: float, call: Callable[[], Any]) -> Any:
+    """``call()``, or ``TimeoutError`` after ``seconds``; the thread left behind is a daemon."""
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - raised again in the caller's thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "value" not in outcome:
+        raise TimeoutError(f"PandaData did not answer within {seconds:g} seconds")
+    return outcome["value"]
+
+
 def _load_dotenv_if_present(path: Path | None = None) -> None:
     """Load simple KEY=VALUE pairs from .env without overwriting environment."""
     env_path = path or Path.cwd() / ".env"
@@ -104,6 +134,9 @@ class PandaDataClient:
         self._username = username or os.environ.get("PANDA_DATA_USERNAME", "")
         self._password = password or os.environ.get("PANDA_DATA_PASSWORD", "")
         self._token_ready = False
+        # Seconds one request may take before it is sent again; None leaves it to
+        # the SDK. Live runs use skills.ingest.panda_bars.live_client().
+        self.request_seconds: float | None = None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -136,8 +169,20 @@ class PandaDataClient:
 
     def _call(self, method_name: str, **kwargs: Any) -> pd.DataFrame:
         """Common call path: ensure auth, then invoke the SDK."""
-        self._ensure_token()
-        return getattr(self._sdk(), method_name)(**kwargs)
+
+        def request() -> pd.DataFrame:
+            self._ensure_token()
+            return getattr(self._sdk(), method_name)(**kwargs)
+
+        if self.request_seconds is None:
+            return request()
+        for attempt in range(1, LIVE_ATTEMPTS + 1):
+            try:
+                return _within(self.request_seconds, request)
+            except TimeoutError as exc:
+                if attempt == LIVE_ATTEMPTS:
+                    raise TimeoutError(f"{exc}, asked {attempt} times ({method_name})") from exc
+        raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------
     # Market bars
@@ -218,8 +263,8 @@ class PandaDataClient:
         ``get_index_min`` (1m only); ``future`` calls ``get_future_min``;
         ``fund`` (listed ETFs) calls ``get_fund_min``. ``frequency`` is one of
         ``1m``, ``5m``, ``15m``, ``60m``. PandaData caps the rows of one minute
-        request and publishes minute bars once a day after the close, so they
-        are not an intraday feed.
+        request. The running trading day is served during the session, a finished bar
+        a few seconds after its end (:mod:`skills.ingest.panda_bars`).
         """
         method = _endpoint(MINUTE_ENDPOINTS, symbol_type, adjust, "minute")
         if frequency not in MINUTE_FREQUENCIES:

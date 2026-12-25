@@ -72,7 +72,7 @@ reports, and tests.
 ```text
 quantspace/
   skills/                 reusable capabilities
-    ingest/               data ingestion: default PandaData client and symbol conversion; intraday bars via AKShare (Sina)
+    ingest/               data ingestion: default PandaData client and symbol conversion; intraday bars from PandaData, LOFs from Sina
     store/                local Parquet storage, DuckDB queries, artifact management
     compute/              indicators, labels, utilities, factor examples
     strategy/             reusable contracts, cross-sectional/time-series types, weight helpers
@@ -100,7 +100,7 @@ writing new research code.
 
 | Skill | Main import | Purpose |
 |---|---|---|
-| `ingest` | `from skills.ingest import PandaDataClient` | Data ingestion, default PandaData access, symbol conversion; today's intraday bars via AKShare (Sina) |
+| `ingest` | `from skills.ingest import PandaDataClient` | Data ingestion, default PandaData access, symbol conversion; today's intraday bars from PandaData, LOFs from Sina (AKShare) |
 | `store` | `from skills.store.data_manager import DataManager` | Market data, factors, backtests, model metadata |
 | `compute` | `from skills.compute.indicators import trend_score` | Indicators, labels, utilities, generic factor examples |
 | `strategy` | `from skills.strategy import StrategyResult` | Reusable contracts, cross-sectional/time-series types, and target-weight helpers |
@@ -148,6 +148,7 @@ uv sync --extra ml          # optional ML helpers (scikit-learn, XGBoost)
 uv sync --extra query       # optional DuckDB querying
 uv sync --extra report      # Jinja2 and report charts
 uv sync --extra live        # Apprise, requests, and APScheduler for IM push and scheduled runs
+uv sync --extra akshare     # Sina quotes (intraday bars of LOFs, or when you choose Sina)
 uv sync --extra tqsdk       # TqSdk free real-time futures quotes and K lines (needs a Shinny account)
 ```
 

@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from .akshare_bars import COLUMNS, FREQUENCIES, IntradayBars, IntradayDependencyError
+from .intraday import COLUMNS, FREQUENCIES, IntradayBars, IntradayDependencyError
 
 SOURCE_TICK = "tqsdk_tick"
 SOURCE_KLINE = "tqsdk_kline"

@@ -87,7 +87,24 @@ def _due_bar(state, now: datetime) -> datetime:
     return due[-1]
 
 
-# --------------------------------------------------------------------------- Sina bars
+# --------------------------------------------------------------------------- today's bars
+
+
+@pytest.mark.parametrize("kind", ["stock", "fund", "future"])
+def test_pandadata_bars_are_there_seconds_after_they_end(kind, panda_client):
+    from skills.ingest.panda_bars import fetch_panda_bars
+
+    windows = RB_WINDOWS if kind == "future" else EQUITY_WINDOWS
+    now = require_session(windows, kind)
+    symbol = {"stock": "000001.SZ", "fund": "510300.SH"}.get(kind) or _dominant(panda_client)
+
+    result = fetch_panda_bars([symbol], "1m", now=now, client=panda_client)
+
+    assert result.errors == {}, result.errors
+    bars = result.bars
+    assert not bars.empty and (bars["eob"] <= pd.Timestamp(now)).all()
+    assert pd.Timestamp(now) - bars["eob"].max() <= timedelta(minutes=2), (symbol, now)
+    assert (bars["high"] >= bars["low"]).all() and (bars["volume"] >= 0).all()
 
 
 @pytest.mark.parametrize("kind", ["stock", "fund", "future"])
@@ -152,7 +169,7 @@ def test_equity_minute_feed_refreshes_updates_and_previews_a_bar(tmp_path, panda
     # A bar run late may find the next one stored too.
     assert pd.Timestamp(closes.index.max()) >= pd.Timestamp(bar)
     sources = set(feed.panel()["source"]) if "source" in feed.panel() else set()
-    assert not sources or {"pandadata", "akshare_sina"} <= sources
+    assert not sources or sources == {"pandadata", "pandadata_intraday"}
 
 
 def test_futures_minute_feed_refreshes_updates_and_previews_a_bar(tmp_path, panda_client):
@@ -178,8 +195,6 @@ def test_futures_minute_feed_refreshes_updates_and_previews_a_bar(tmp_path, pand
 
     outcome = run_bar(spec, feed, _equal_weights, bar=bar, now=now, data_root=tmp_path)
 
-    if outcome.status == "stale":
-        pytest.xfail(f"Sina futures bars lag (measured 1-3 minutes): {outcome.detail}")
     assert outcome.status in {"preview", "unchanged"}, (outcome.status, outcome.detail)
 
 
@@ -211,41 +226,37 @@ def _daily_cutoff(kind: str) -> tuple[datetime, datetime]:
 
 
 @pytest.mark.parametrize("kind", ["fund", "stock", "future"])
-def test_daily_bars_end_with_todays_bar_from_sina(kind, panda_client):
+def test_daily_bars_end_with_todays_bar(kind, panda_client):
     """Today's bar is the 1-minute bars of the trading day up to the cut-off."""
-    from skills.ingest.akshare_bars import fetch_intraday_bars
-    from skills.live_trade.daily import SESSION_GAP, DailyNotReady, load_daily_bars
+    from skills.ingest.panda_bars import fetch_panda_bars
+    from skills.live_trade.daily import SESSION_GAP, load_daily_bars
     from skills.live_trade.feeds import load_calendar
     from skills.live_trade.spec import Instrument
 
     now, cutoff = _daily_cutoff(kind)
     symbol = {"fund": "510300.SH", "stock": "000001.SZ", "future": "RB_DOMINANT.SHF"}[kind]
-    try:
-        bars = load_daily_bars(
-            panda_client,
-            [Instrument(symbol=symbol, asset=kind)],
-            "2025-01-02",
-            now.date(),
-            cutoff=cutoff.time(),
-            now=now,
-        )
-    except DailyNotReady as exc:
-        if kind == "future":
-            pytest.xfail(f"Sina futures bars lag (measured 1-3 minutes): {exc}")
-        raise
+    bars = load_daily_bars(
+        panda_client,
+        [Instrument(symbol=symbol, asset=kind)],
+        "2025-01-02",
+        now.date(),
+        cutoff=cutoff.time(),
+        now=now,
+    )
 
     previous = load_calendar(panda_client, now.date()).previous(now.date())
     days = [pd.Timestamp(day).date() for day in bars.raw_close.index[-2:]]
     assert days == [previous, now.date()]
     contract = bars.contracts[symbol]
-    minute = fetch_intraday_bars([contract], "1m", now=now).bars
+    minute = fetch_panda_bars(
+        [contract], "1m", now=now, trading_date=now.date(), client=panda_client
+    ).bars
     since = datetime.combine(previous, SESSION_GAP)
     minute = minute[(minute["eob"] > since) & (minute["eob"] <= cutoff)].sort_values("eob")
     today = bars.raw_panel.loc[(symbol, pd.Timestamp(now.date()))]
     assert today["close"] == float(minute["close"].iloc[-1]) > 0
     assert today["low"] <= min(today["open"], today["close"]) <= today["high"]
     if kind == "future":
-        # Futures bars keep changing for a minute or two; only the shape is checked.
         assert today["volume"] > 0
         assert bars.factors[symbol] == 1.0 and contract == _dominant(panda_client)
         assert bars.multipliers[symbol] == 10
@@ -304,7 +315,7 @@ def _workflow(module: str, *args: str) -> tuple[int, dict]:
 def test_daily_workflow_previews_the_last_trading_day(
     module, strategy_id, capital, tmp_path, panda_client
 ):
-    """Any time: the last trading day's run at its 14:50 bar, which Sina still serves."""
+    """Any time: the last trading day's run at its 14:50 bar."""
     from skills.live_trade.feeds import load_calendar
 
     today = datetime.now().date()
@@ -334,7 +345,7 @@ def test_rb_minute_workflow_refreshes_and_previews_the_due_bar(tmp_path, panda_c
     code, report = _workflow(module, "--bar", bar.isoformat(), "--data-root", str(tmp_path))
 
     if report["status"] == "stale":
-        pytest.xfail(f"Sina futures bars lag: {report['detail']}")
+        pytest.xfail(f"PandaData has not posted the bar yet: {report['detail']}")
     assert code == 0 and report["status"] in {"preview", "unchanged"}, report
     assert report["execution"] is None
 
@@ -404,7 +415,7 @@ def test_daily_futures_target_trades_on_simnow_then_flattens(panda_cli, panda_cl
             now=now,
         )
     except DailyNotReady as exc:
-        pytest.xfail(f"Sina futures bars lag: {exc}")
+        pytest.xfail(f"PandaData has not posted the bar yet: {exc}")
     price = float(closes.raw_close.iloc[-1][symbol])
     contract = closes.contracts[symbol]
     # One contract's notional is about 1.5 times the target, so it rounds down to one.

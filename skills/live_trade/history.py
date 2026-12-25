@@ -1,7 +1,7 @@
 """PandaData daily data shared by the daily and the minute live feeds.
 
-Both feeds take history from PandaData up to the previous trading day and today's prices
-from Sina. Stocks and funds signal on backward-adjusted prices: a day's factor is PandaData's
+Both feeds take history from PandaData up to the previous trading day; today's prices come
+from each symbol's intraday source (:mod:`skills.ingest.intraday`). Stocks and funds signal on backward-adjusted prices: a day's factor is PandaData's
 adjusted close over its raw close, and today's raw prices are multiplied by today's factor,
 which is yesterday's unless today is an ex-date. Futures are never adjusted; a continuous
 symbol (``RB_DOMINANT.SHF``) trades the contract PandaData names dominant for the day.
@@ -113,54 +113,51 @@ def today_factors(
     """Today's factor per stock or fund, and the symbols whose factor is not known yet.
 
     The factor carries over from ``last`` (the previous trading day's) unless today is an
-    ex-date. A stock's new factor is PandaData's ``ex_cum_factor`` once published. Given
-    the previous raw close (``last_closes``) and the exchange's previous close for today
-    (``pre_closes``, the ex-dividend reference price on an ex-date), a difference between
-    the two is an ex-date too, and the factor grows by their ratio, the way PandaData's
-    backward adjustment moves: on all seven ex-dates of the 18 rotation ETFs since 2023
-    (510300.SH, 511130.SH) the ratio gives PandaData's factor within 1.3e-5, where
-    carrying yesterday's over is off by 0.5-2.5%. That covers funds, whose dividends
-    PandaData does not publish (``get_fund_etf_dividend`` comes back empty), and stocks
-    whose factor is not out yet. Without either, a stock with an announced ex-date today
-    is halted.
+    ex-date. A stock's new factor is PandaData's ``ex_cum_factor``, published before the
+    ex-date: all 9335 events of 2025 and 2026 were, and on 12 sampled ex-dates every stock
+    whose previous close the exchange had adjusted (133) had one. A stock with an announced
+    ex-date today and no factor yet is halted.
+
+    A fund has no such event. Given the previous raw close (``last_closes``) and the
+    exchange's previous close for today (``pre_closes``, the ex-dividend reference price on
+    an ex-date), a difference between the two is an ex-date, and the factor grows by their
+    ratio, the way PandaData's backward adjustment moves: on all seven ex-dates of the 18
+    rotation ETFs since 2023 (510300.SH, 511130.SH) the ratio gives PandaData's factor
+    within 1.3e-5, where carrying yesterday's over is off by 0.5-2.5%.
     """
     items = list(items)
     factors = {item.symbol: last[item.symbol] for item in items}
     halted: dict[str, str] = {}
     stamp = yyyymmdd(trading_date)
-    derived: dict[str, float] = {}
+    stocks = [item.symbol for item in items if item.asset == "stock"]
+    if stocks:
+        events = client.get_adj_factor(stocks, stamp, stamp)
+        if events is not None and not events.empty:
+            events = events[events["ex_date"].astype(str) == stamp]
+            for symbol, value in zip(events["symbol"].astype(str), events["ex_cum_factor"]):
+                factors[symbol] = round(float(value), 6)
+            published = set(events["symbol"].astype(str))
+        else:
+            published = set()
+        for symbol in stocks:
+            if symbol in published:
+                continue
+            plans = client.get_stock_dividend(
+                yyyymmdd(trading_date - timedelta(365)), stamp, symbol=symbol
+            )
+            if (
+                plans is not None
+                and not plans.empty
+                and (plans["ex_date"].astype(str) == stamp).any()
+            ):
+                halted[symbol] = f"{trading_date} 是除权除息日，PandaData 还没有发布当天的复权因子"
     for item in items:
         before = (last_closes or {}).get(item.symbol)
         reference = (pre_closes or {}).get(item.symbol)
-        if before and reference and abs(before / reference - 1) > 1e-6:
-            derived[item.symbol] = round(last[item.symbol] * before / reference, 6)
-    for item in items:
-        if item.asset != "stock":
+        if item.asset != "fund" or not before or not reference:
             continue
-        symbol = item.symbol
-        plans = client.get_stock_dividend(
-            yyyymmdd(trading_date - timedelta(365)), stamp, symbol=symbol
-        )
-        announced = (
-            plans is not None and not plans.empty and (plans["ex_date"].astype(str) == stamp).any()
-        )
-        if not announced and symbol not in derived:
-            continue
-        events = client.get_adj_factor(symbol, stamp, stamp)
-        rows = (
-            events[events["ex_date"].astype(str) == stamp]
-            if events is not None and not events.empty
-            else pd.DataFrame()
-        )
-        if not rows.empty:
-            factors[symbol] = round(float(rows["ex_cum_factor"].iloc[-1]), 6)
-        elif symbol in derived:
-            factors[symbol] = derived[symbol]
-        else:
-            halted[symbol] = f"{trading_date} 是除权除息日，PandaData 还没有发布当天的复权因子"
-    for item in items:
-        if item.asset == "fund" and item.symbol in derived:
-            factors[item.symbol] = derived[item.symbol]
+        if abs(before / reference - 1) > 1e-6:
+            factors[item.symbol] = round(last[item.symbol] * before / reference, 6)
     return factors, halted
 
 

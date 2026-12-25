@@ -1,12 +1,15 @@
-"""Offline stand-ins for PandaData and Sina (AKShare) used by the minute-level live tests.
+"""Offline stand-ins for PandaData and Sina (AKShare) used by the live tests.
 
 The fake PandaData client answers the calls :class:`~skills.live_trade.feeds.MinuteFeed`
-makes with tables shaped like the real ones; the fake AKShare module serves bars the test
-puts in. Nothing reaches the network.
+makes with tables shaped like the real ones; today's bars, from it or from the fake AKShare
+module, are the ones the test puts in. Nothing reaches the network. ``RB_SPEC`` and
+``EQUITY_SPEC`` read Sina; ``RB_PANDA_SPEC`` and ``EQUITY_PANDA_SPEC`` keep the default,
+PandaData.
 """
 
 from __future__ import annotations
 
+import sys
 from datetime import date, datetime
 
 import pandas as pd
@@ -26,6 +29,7 @@ RB_SPEC = LiveSpec(
     instruments=(Instrument(symbol="RB_DOMINANT.SHF", asset="future"),),
     warmup_bars=48,
     adjust="none",
+    intraday_source="akshare",
 )
 EQUITY_SPEC = LiveSpec(
     strategy_id="eq_demo",
@@ -35,7 +39,9 @@ EQUITY_SPEC = LiveSpec(
         Instrument(symbol="510300.SH", asset="fund"),
     ),
     warmup_bars=20,
+    intraday_source="akshare",
 )
+RB_PANDA_SPEC, EQUITY_PANDA_SPEC = RB_SPEC.with_source(None), EQUITY_SPEC.with_source(None)
 
 
 def _stamp(day: date) -> str:
@@ -55,7 +61,10 @@ class FakePandaData:
     PandaData has already released for them.
     Daily closes are ``base`` unless ``daily[(symbol, day)]`` says otherwise, previous
     closes too unless ``pre_closes[(symbol, day)]`` does; daily bars stop at
-    ``daily_until`` when set, as before PandaData publishes the day.
+    ``daily_until`` when set, as before PandaData publishes the day; a fund's bar of a later
+    day is the running one: no adjustment factor yet, and the last close as previous close.
+    Today's bars of actual codes are the ones :meth:`add` was given; codes in ``failing``
+    make their request raise.
     """
 
     def __init__(self):
@@ -70,6 +79,8 @@ class FakePandaData:
         self.daily: dict[tuple[str, date], float] = {}
         self.pre_closes: dict[tuple[str, date], float] = {}
         self.daily_until: date | None = None
+        self.today: dict[str, list[tuple]] = {}
+        self.failing: set[str] = set()
         self.calls: list[tuple] = []
 
     # ---------------------------------------------------------------- reference data
@@ -107,8 +118,37 @@ class FakePandaData:
     def _base(self, symbol: str) -> float:
         return 3000.0 if symbol.endswith(".SHF") else 10.0
 
+    def add(self, symbol: str, *rows: tuple) -> None:
+        """Bars ``(eob, close)`` or ``(eob, close, volume)`` of the running trading day."""
+        self.today.setdefault(symbol, []).extend(rows)
+
+    def _today_minutes(self, symbols, start, end):
+        if self.failing & set(symbols):
+            raise ConnectionError("PandaData closed the connection")
+        rows = []
+        for symbol in symbols:
+            for eob, close, *volume in self.today.get(symbol, []):
+                day = eob.date() if eob.hour < 18 else CALENDAR.next(eob.date())
+                if start <= _stamp(day) <= end:
+                    rows.append(
+                        {
+                            "symbol": symbol,
+                            "date": _stamp(eob.date()),
+                            "datetime": eob.strftime("%Y-%m-%d %H:%M:%S"),
+                            "open": close,
+                            "high": close + 1,
+                            "low": close - 1,
+                            "close": close,
+                            "volume": volume[0] if volume else 50.0,
+                            "trading_date": _stamp(day),
+                        }
+                    )
+        return pd.DataFrame(rows[::-1])
+
     def fetch_market_min_data(self, symbol, start, end, *, symbol_type, frequency):
         self.calls.append(("minute", symbol, start, end, symbol_type, frequency))
+        if isinstance(symbol, list):  # today's bars are asked for in batches
+            return self._today_minutes(symbol, start, end)
         sessions = parse_trading_hours(RB_HOURS) if symbol_type == "future" else EQUITY_SESSIONS
         rows = []
         for day in _days(start, end):
@@ -153,16 +193,23 @@ class FakePandaData:
                         "close": close * scale,
                         "volume": 1000.0,
                         "pre_close": self.pre_closes.get((symbol, day), self._base(symbol)),
+                        "cum_adj_factor": self._factor(symbol, day),
                     }
                 )
         columns = ["symbol", "date", "open", "high", "low", "close", "volume", "pre_close"]
-        return pd.DataFrame(rows, columns=columns)
+        return pd.DataFrame(rows, columns=[*columns, "cum_adj_factor"])
 
     def fetch_market_data(self, symbol, start, end, *, type, adjust=None):
         return self._daily(symbol, start, end, adjust == "post")
 
     def get_fund_daily(self, start, end, *, symbol):
-        return self._daily(symbol, start, end, False)
+        table = self._daily(symbol, start, end, False)
+        if table.empty and start == end:  # the running day
+            until, self.daily_until = self.daily_until, None
+            table = self._daily(symbol, start, end, False).assign(cum_adj_factor=float("nan"))
+            table["pre_close"] = [self._base(name) for name in table["symbol"]]
+            self.daily_until = until
+        return table
 
     def get_fund_daily_post(self, start, end, *, symbol):
         return self._daily(symbol, start, end, True)
@@ -177,8 +224,9 @@ class FakePandaData:
 
     def get_adj_factor(self, symbol, start, end):
         rows = [
-            {"symbol": symbol, "ex_date": day, "ex_cum_factor": value}
-            for day, value in self.published.get(symbol, {}).items()
+            {"symbol": name, "ex_date": day, "ex_cum_factor": value}
+            for name in ([symbol] if isinstance(symbol, str) else symbol)
+            for day, value in self.published.get(name, {}).items()
             if start <= day <= end
         ]
         return pd.DataFrame(rows, columns=["symbol", "ex_date", "ex_cum_factor"])
@@ -218,3 +266,24 @@ class FakeSina:
 
     def stock_zh_a_hist_min_sina(self, symbol, period, adjust=""):
         return self._page(symbol, "day")
+
+
+def forbid_other_sources(monkeypatch, *, quotes=None) -> None:
+    """Fail the test if anything imports AKShare or TqSdk or asks Sina or TqSdk for data.
+
+    ``quotes`` stands in for the one request ETF strategies may make, Sina's quotes.
+    """
+    import requests
+
+    import skills.ingest.akshare_bars as akshare_bars
+    import skills.ingest.tqsdk_bars as tqsdk_bars
+
+    def refused(*args, **kwargs):
+        raise AssertionError("only PandaData may be asked")
+
+    for package in ("akshare", "tqsdk"):
+        monkeypatch.setitem(sys.modules, package, None)  # importing it raises ImportError
+    monkeypatch.setattr(akshare_bars, "fetch_intraday_bars", refused)
+    monkeypatch.setattr(akshare_bars, "fetch_sina_quotes", quotes or refused)
+    monkeypatch.setattr(tqsdk_bars, "fetch_tq_bars", refused)
+    monkeypatch.setattr(requests, "get", refused)

@@ -28,10 +28,10 @@ All of these must hold:
   minute, `open`, `high`, `low`, `close`, `volume`, `open_interest` of the `LiveSpec`
   symbols only.
 - [ ] Minute: a fixed list of futures, or of stocks and funds (not both); `1m`, `5m`,
-  `15m`, `30m` or `60m`; every session a whole number of bars (rebar rules out 30m
-  and 60m).
+  `15m` or `60m` (PandaData has no 30m); every session a whole number of bars (rebar
+  rules out 60m).
 - [ ] Fast enough: a `--bar` process gets one bar, at most five minutes, including
-  the Sina fetch and 7–8 seconds of orders; a daily run gets 30 minutes. Fit models
+  fetching today's bars and 7–8 seconds of orders; a daily run gets 30 minutes. Fit models
   offline or on a causal schedule, not on every bar.
 - [ ] Stock and fund weights are not negative; futures may be (short). The sum of
   absolute weights is the exposure of `--capital`.
@@ -59,7 +59,7 @@ def target_weights(close):           # the backtest calls this too
     return my_rule_weights(close, rebalance_start=HISTORY_START)
 
 def load_inputs(client, trade_date, market_dir=None) -> LiveInputs:
-    # PandaData to yesterday + today's bar from Sina's 1-minute bars up to 14:50
+    # PandaData to yesterday + today's bar from 1-minute bars up to 14:50
     bars = load_daily_bars(client, SYMBOLS, HISTORY_START, trade_date, asset="fund")
     if market_dir is not None:       # --write only; never write data/market/
         bars.panel.to_parquet(market_dir / "bars_post.parquet")
@@ -144,13 +144,13 @@ backtested the way live trading holds it, sized only when its weights change, wi
 
 | Item | Backtest | Live | Where live departs |
 |------|----------|------|--------------------|
-| Signal row | row t from bar t's close | daily: day t at 14:51, the 14:50 price as day t's close; minute: `bar_delay_seconds` (default 40 for Sina, 3 for TqSdk) after bar t ends | daily: the last ten minutes of day t are missing from its close; `stale` until the data has bar t |
+| Signal row | row t from bar t's close | daily: day t at 14:51, the 14:50 price as day t's close; minute: `bar_delay_seconds` (default 5 for PandaData, 40 for Sina, 3 for TqSdk) after bar t ends | daily: the last ten minutes of day t are missing from its close; `stale` until the data has bar t |
 | Execution | `signal_lag=1`: row t is held from bar t+1 (`executed_weights = weights.shift(1)`), filled at `trade_at` | daily: traded before 15:00 of day t (by hand, or futures orders with `--account`); minute orders: best opposite quote about 50 seconds into bar t+1 | daily matches `trade_at="close", signal_lag=0`, filled about ten minutes before the close; minute lies between `"open"` (optimistic) and `"close"` (pessimistic) with `signal_lag=1`. Minute `signal_lag=0` with `trade_at="close"` fills at the close the signal used, which live cannot do |
 | Adjustment | the series you backtested | daily: whatever `load_inputs` builds (rotation: post, like `1d_adj`); minute stocks and funds `adjust="post"`; futures never | scale-free signals (returns, MA cross sign, ranks) agree under pre and post; level-based ones (price thresholds, ATR in points) need the same series. Futures on a post-adjusted dominant series can differ from live near rolls; backtest the unadjusted series for the same signals (its returns then include roll gaps) |
 | Units | percent: fractional weights; lots: whole lots booked by quantity (`unit="lots"`) | percent: `weight * capital / (raw close * multiplier)` rounded toward zero to whole contracts or `--lot-size` shares, worked out when the weight or `--capital` changes and held after that (`sized_lots.json`, messages and futures orders alike); lots: the target lots | percent: under-exposure with little capital (100000 on rebar at 3010 x 10 is 3 contracts, 90%), and the backtest returns to the weights on every bar while live holds the contracts; `percent_to_lots` plus a lots backtest is the account live builds; lots: none beyond fills |
 | Costs and fills | constant `commission`, `slippage_bp`; constraints only with `enforce_trade_constraints` | the spread; `working` orders are re-targeted next bar; `rejected` | real costs and partial fills |
 | Continuous futures | percent: holds the continuous series; lots: holds the contract of PandaData's dominant table, rolled at each contract's own price on the roll bar with costs on both legs | trades the dominant actual contract (same dominant table); on a roll day other months go to 0 | percent: roll trades and their cost; lots: fills only. The continuous series' `dominant_id` can switch a day after the dominant table (RB: table 2025-08-29, series 09-01), so a signal computed on it may differ around a roll |
-| Data | final PandaData bars | Sina bars, revised 10–30 seconds after the close (80 for the first bars after the open), or for futures bars built from TqSdk ticks, which matched PandaData's minutes exactly | the next refresh alerts `reconcile` for every bar whose target changed |
+| Data | final PandaData bars | PandaData's bars a few seconds after they end (LOFs, or when chosen: Sina bars, revised 10–30 seconds after the close, 80 for the first bars after the open; futures bars built from TqSdk ticks, which matched PandaData's minutes exactly) | the next refresh alerts `reconcile` for every bar whose target changed |
 | Missing runs | none | `missed` past the deadline, `stale` days, halted stocks keep their last weight | gaps the backtest never has |
 
 ## 4. Verify
@@ -165,14 +165,13 @@ Offline tests in `tests/strategies/<domain>/test_live_<name>.py`, with the fakes
   `replay_mismatches(workflow.target_weights, history, window=SPEC.warmup_bars) == []`
   for minute, `window=None` (from the first row) for daily. Also assert that a shorter
   window fails, so the check is known to bite.
-- [ ] End to end: monkeypatch `skills.ingest.PandaDataClient` (and
-  `skills.ingest.akshare_bars._load_akshare` with `FakeSina`), run
+- [ ] End to end: monkeypatch `skills.ingest.PandaDataClient` with `FakePandaData`, give
+  it today's bars with `add(symbol, (eob, close))`, call `forbid_other_sources`, run
   `main(["--refresh", "--now", ...])` then `main(["--bar", ..., "--now", ...])`, and
-  check the report's `target` is the backtest's row. Daily: a fake client with
-  `get_trade_cal` and the download calls (with `pre_close`), and `FakeSina`
-  serving each day's 14:50 bar, as in
+  check the report's `target` is the backtest's row. LOFs come from `FakeSina` through
+  `skills.ingest.akshare_bars._load_akshare`, as in
   `tests/strategies/cross_sectional/test_live_asset_class_rotation.py`.
-- [ ] By hand, previews only: `--bar <end> --now <end + 45 s>` on a bar of the current
+- [ ] By hand, previews only: `--bar <end> --now <end + 10 s>` on a bar of the current
   trading day; `--test`, then `--test --write` for the IM path.
 - [ ] Live: `reconcile` alerts and `data/live/<id>/reconcile/<date>.signals.json`.
 

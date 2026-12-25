@@ -48,13 +48,13 @@ ledger.record(signal, results, [result.channel for result in results])
 | `skills.live_trade.ledger` | `SignalLedger`: last fully delivered target and per-channel results under `data/live/<strategy_id>/ledger.json` |
 | `skills.live_trade.notify` | `NOTIFY_ENV` per-IM variables (`QS_NOTIFY_WECOM`, `QS_NOTIFY_FEISHU`, `QS_NOTIFY_DINGTALK`, `QS_NOTIFY_SLACK`, `QS_NOTIFY_DISCORD`) with platform checks, IM URL normalization, redacted channel labels, message formatting, delivery (WeCom, Feishu, DingTalk posted directly and checked by error code; Slack, Discord via Apprise) |
 | `skills.live_trade.runner` | `run_live`, `LiveInputs`, `RunOutcome`, `RunLog`, `DataNotReady`, `deliver_signal`, `send_alert`, `trade_target`, `futures_lots`, `hold_sized_units`, `sizing_note`, `stop_file`: one scheduled run of a trade date (trading-day and freshness checks, delivery, run log, alerts) and the futures order step shared with minute bars |
-| `skills.live_trade.daily` | `load_daily_bars`, `DailyBars`, `DailyNotReady`, `CUTOFF`, `RUN_TIMES`, `INTRADAY_SOURCE`: a daily strategy's bars at 14:50, PandaData to yesterday plus today's bar from 1-minute bars of Sina or (futures) TqSdk |
+| `skills.live_trade.daily` | `load_daily_bars`, `DailyBars`, `DailyNotReady`, `CUTOFF`, `RUN_TIMES`, `INTRADAY_SOURCE`: a daily strategy's bars at 14:50, PandaData to yesterday plus today's bar from the 1-minute bars of each symbol's source |
 | `skills.live_trade.history` | `daily_bars`, `daily_closes`, `close_table`, `adjustment_factors`, `today_factors`, `dominant_contracts`, `contract_multipliers`: PandaData daily data shared by the daily and minute feeds |
 | `skills.live_trade.scheduler` | `ScheduleConfig`, `JobConfig`, `run_job`, `tick`, `catch_up`, `build_scheduler`, `next_runs`, `run_until_stopped`, `serve`: APScheduler 3.x cron triggers that start workflow processes |
 | `skills.live_trade.workflow` | `daily_main`, `minute_main`, `workflow_arguments`, `is_trading_day`, `load_with_relogin`, `replay_mismatches`: the command-line entry of a strategy workflow module, and the check that a live run reproduces the backtest's rows |
 | `skills.live_trade.spec` | `LiveSpec`, `Instrument`: what a minute-level strategy trades, its bar interval, warm-up, price adjustment, and bar timing |
 | `skills.live_trade.clock` | `TradingCalendar`, `Session`, `parse_trading_hours`, `bar_ends`, `bars_per_day`, `has_night_session`, `due_bars`, `EQUITY_SESSIONS`: trading sessions and bar end times |
-| `skills.live_trade.feeds` | `MinuteFeed`, `FeedState`, `read_feed_state`, `upcoming_trading_date`, `FeedNotReady`: PandaData history plus today's bars from the spec's intraday source (Sina, or TqSdk ticks for futures) in the live store |
+| `skills.live_trade.feeds` | `MinuteFeed`, `FeedState`, `read_feed_state`, `upcoming_trading_date`, `FeedNotReady`: PandaData history plus today's bars from each symbol's source (`LiveSpec.sources`) in the live store |
 | `skills.live_trade.minute` | `run_bar`, `refresh_day`, `reconcile_signals`, `RefreshOutcome`, `SignalMismatch`: one bar per run, the pre-open refresh, and reconciliation |
 | `skills.live_trade.panda_cli` | The PandaAI client's bundled `panda-live-trading` CLI: `discover_cli`, `cli_version`, `run_cli`, `list_accounts` (`PandaAccount`), `capability_problems`, `version_problem`, `require_actual_contract`, `PandaCliError` |
 
@@ -168,34 +168,37 @@ def main(argv=None) -> int:
 ```
 
 - `load_daily_bars(client, instruments, start, trade_date, asset=None,
-  adjust="post", cutoff=CUTOFF, now=None)` returns `DailyBars`: `panel` (signal
+  adjust="post", cutoff=CUTOFF, now=None, source=None)` returns `DailyBars`: `panel` (signal
   bars) and `raw_panel` (unadjusted), `(symbol, eob)` panels of open, high, low,
   close, volume whose last day is `trade_date` at the cut-off (14:50); `close`
   and `raw_close`, their closes as eob by symbol tables; `contracts`,
-  `multipliers`, today's `factors`, `suspended`, `notes` and `inputs(weights)` (a
+  `multipliers`, today's `factors`, `suspended`, `sources`, `sina_pre_close`, `notes` and `inputs(weights)` (a
   `LiveInputs` with raw closes as prices, multipliers, contracts and notes).
   History is PandaData daily bars (`daily_bars`) from `start` to the previous
   trading day; today's bar aggregates the 1-minute bars of the trading day
   up to `cutoff` (first open, highest high, lowest low, the cut-off close, summed
   volume), prices times today's factor
   (`today_factors(client, items, last, trading_date, last_closes=, pre_closes=)`:
-  the previous day's post/raw ratio, times yesterday's close over today's
-  previous close when they differ, as on an ex-date; a stock's published
-  `ex_cum_factor` first). Today's previous close comes from PandaData once the
-  day is published, else from `fetch_sina_quotes` (`skills.ingest.akshare_bars`).
+  the previous day's post/raw ratio, unless today is an ex-date: a stock takes its
+  published `ex_cum_factor`, a fund grows the ratio by yesterday's close over today's
+  previous close). A fund's previous close comes from PandaData's bar once the day is
+  published (`cum_adj_factor` is filled in; before that its `pre_close` is not adjusted)
+  and from `fetch_sina_quotes` (`skills.ingest.akshare_bars`, no AKShare needed) while
+  the market is open; `sina_pre_close` lists those funds.
   Futures continuous symbols take the dominant contract's price and are never
-  adjusted. It raises `DailyNotReady` (a `DataNotReady`) while a cut-off bar or
-  today's previous close is missing, or a stock with an announced ex-date has
-  neither a published factor nor a moved previous close. A minute without trades
-  has no Sina bar, so the close is the last trade at or before the cut-off once a
-  later bar is out or `SETTLE` (two minutes, five for futures) has passed; a stock
+  adjusted. It raises `DailyNotReady` (a `DataNotReady`) while a cut-off bar or a
+  fund's previous close is missing, or a stock with an announced ex-date has no
+  published factor. PandaData has a bar for every minute. Sina and TqSdk have none for
+  a minute without trades, so there the close is the last trade at or before the cut-off
+  once a later bar is out or `SETTLE` (two minutes, five for futures) has passed. A stock
   or fund with no trade today keeps the previous close with no volume and is
-  listed in `suspended`. `instruments` are
-  `Instrument`s, or symbols of one `asset`. `source` (`akshare` or `tqsdk`; None
-  takes `INTRADAY_SOURCE`, which `daily_main` sets from `--intraday-source`)
-  picks where futures' 1-minute bars come from; stocks and funds always come from
-  Sina. `DailyBars.source` records what was used (`akshare`, `tqsdk`, or
-  `tqsdk+akshare`) and the first note says it.
+  listed in `suspended`. `instruments` are `Instrument`s, or symbols of one `asset`.
+  `source` picks where the 1-minute bars come from, as `parse_choice` of
+  `skills.ingest.intraday` reads it: `pandadata`, `akshare` or `tqsdk` for every
+  symbol, or kinds such as `etf=akshare`. `INTRADAY_SOURCE`, which `daily_main` sets
+  from `--intraday-source`, wins over it; without either each symbol takes its default.
+  A source that does not cover a symbol raises `ValueError`. `DailyBars.sources` maps each symbol to
+  its source and the first note names them.
 - `daily_main(strategy_id, load, argv=None, *, unit="percent")` parses `workflow_arguments(argv)`
   (`--date`, `--write`, `--final`, `--test`, `--data-root`, `--capital`,
   `--lot-size`, `--account`, `--max-lots`, `--intraday-source`), asks PandaData's calendar
@@ -348,17 +351,18 @@ def main(argv=None) -> int:
 
 - `LiveSpec(strategy_id, frequency, instruments, warmup_bars, adjust="post",
   bar_delay_seconds=None, deadline_seconds=None, spare_days=2,
-  intraday_source="akshare", unit="percent")`. `unit="lots"` makes the
+  intraday_source=None, unit="percent")`. `unit="lots"` makes the
   target table whole lots (see `TargetSnapshot`). `Instrument` checks that the code matches its
   asset (`stock`, `fund`, `future`); `continuous` is true for codes such as
   `RB_DOMINANT.SHF`. One spec trades either futures or stocks and funds;
-  `intraday_source="tqsdk"` (bars built from TqSdk ticks) needs futures.
-  `delay_seconds` is `bar_delay_seconds` or the source's default
-  (`DEFAULT_BAR_DELAY`: 40 for `akshare`, 3 for `tqsdk`). `deadline` defaults to
-  one bar plus the delay (340 seconds for Sina's `5m`, 100 for its `1m`, 303 for
-  TqSdk's `5m`) and must exceed the delay. `with_source(source)` is the same spec
-  on another source, validated again; `minute_main` applies `--intraday-source`
-  with it.
+  `intraday_source` takes the same values as `load_daily_bars`' `source`, and
+  `sources` is the resulting source of each symbol. There is no `30m`.
+  `delay_seconds` is `bar_delay_seconds` or the longest default of the sources in use
+  (`DEFAULT_BAR_DELAY`: 5 for `pandadata`, 40 for `akshare`, 3 for `tqsdk`).
+  `deadline` defaults to one bar plus the delay (305 seconds for PandaData's `5m`, 65
+  for its `1m`, 340 for Sina's `5m`) and must exceed the delay. `with_source(source)`
+  is the same spec on another source, validated again; `minute_main` applies
+  `--intraday-source` with it.
 - `MinuteFeed(spec, client, data_root=None, akshare=None, tqsdk=None, pause=0.3)`
   (`tqsdk`: a function returning a logged-in TqSdk API, for tests):
   `refresh(trading_date, now=None)` reloads `ceil(warmup_bars / bars per day) +
@@ -366,9 +370,9 @@ def main(argv=None) -> int:
   `data/live/<id>/market/<frequency>/`, first comparing the intraday bars stored
   for those days (`RefreshReport.comparisons`, `BarComparison`), and writes
   `feed.json` (`FeedState`). `update(now)` appends today's finished bars of the
-  spec's source (`fetch_intraday_bars` or `skills.ingest.tqsdk_bars.fetch_tq_bars`) of
-  the scheduled bar ends and reports `latest`, `added`, and per-symbol `errors`
-  (`UpdateReport`). `panel()` is the `(symbol, eob)` panel the weight function
+  spec's sources (`skills.ingest.intraday.fetch_bars`) of
+  the scheduled bar ends and reports `latest`, `added`, per-symbol `errors`, and the
+  symbols whose request got no answer in time, `unanswered` (`UpdateReport`). `panel()` is the `(symbol, eob)` panel the weight function
   gets; `closes()` the signal closes; `raw_closes()` the unadjusted closes used
   for sizing. `state()` raises `FeedNotReady` before the first refresh.
 - The store keeps `open`, `high`, `low`, `close` (adjusted as the spec says),
@@ -377,10 +381,10 @@ def main(argv=None) -> int:
   `source`. Futures night bars carry the next trading day's `trading_date`.
 - Stock and fund factors are the daily post-adjusted close over the raw close of
   each day (`fetch_market_data` with `adjust="post"`, `get_fund_daily_post`).
-  Today's factor is the last known one, or for a stock whose ex-date is today
-  (`get_stock_dividend`) the published `ex_cum_factor` of `get_adj_factor`; if
-  that is missing the stock is in `FeedState.halted`. A fund's ex-date is not
-  caught before the open: PandaData publishes no fund dividends, and the
+  Today's factor is the last known one, or for a stock whose ex-date is today the
+  published `ex_cum_factor` of `get_adj_factor`; a stock with an ex-date announced for
+  today (`get_stock_dividend`) and no factor is in `FeedState.halted`. A fund's ex-date is not
+  caught before the open: PandaData publishes fund dividends in the evening, and the
   exchange's previous close (what the 14:50 daily path checks) is only quoted
   once the session starts.
 - `run_bar(spec, feed, compute, bar=, now=, write=False, capital=None,

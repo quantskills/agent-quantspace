@@ -79,7 +79,7 @@ uv run python -m pytest -m "smoke and not research" -rs -q # 只跑 qs 命令，
 
 ## 实盘实测
 
-`tests/live/` 在交易时段用真实数据源测 `live_trade`：新浪 K 线、PandaData、14:50 日级别取数、
+`tests/live/` 在交易时段用真实数据源测 `live_trade`：PandaData 和新浪的 K 线、14:50 日级别取数、
 分钟线取数与工作流、PandaAI 客户端 CLI。和冒烟测试一样，只有 `-m` 表达式包含 `live` 才会运行：
 
 ```bash

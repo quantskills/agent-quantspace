@@ -12,7 +12,7 @@ from skills.live_trade.minute import refresh_day, run_bar
 from skills.live_trade.runner import RunLog
 
 from .conftest import FEISHU
-from .fakes import EQUITY_SPEC, FRIDAY, MONDAY, RB_SPEC, FakePandaData, FakeSina
+from .fakes import EQUITY_SPEC, FRIDAY, MONDAY, RB_PANDA_SPEC, RB_SPEC, FakePandaData, FakeSina
 
 BAR = datetime(2026, 11, 20, 21, 5)  # first bar of Monday's trading day
 READY = datetime(2026, 11, 20, 21, 5, 25)
@@ -251,3 +251,23 @@ def test_refresh_day_alerts_halted_symbols(tmp_path, http):
 
     assert outcome.status == "refreshed" and outcome.trade_date == FRIDAY.isoformat()
     assert len(http.sent) == 1 and "601998.SH" in http.sent[0]["body"]
+
+
+def test_a_request_without_an_answer_is_late_data_with_the_reason(tmp_path, http, monkeypatch):
+    client = FakePandaData()
+    feed = MinuteFeed(RB_PANDA_SPEC, client, data_root=tmp_path)
+    refresh_day(
+        RB_PANDA_SPEC, feed, _above_3000, now=datetime(2026, 11, 20, 18), data_root=tmp_path
+    )
+
+    def silent(*args, **kwargs):
+        raise TimeoutError("PandaData did not answer within 15 seconds, asked 3 times")
+
+    monkeypatch.setattr(client, "fetch_market_min_data", silent)
+    outcome = _run(feed, tmp_path, now=datetime(2026, 11, 20, 21, 5, 6), write=True)
+
+    assert (outcome.status, outcome.exit_code) == ("stale", 3) and http.sent == []
+    assert "PandaData 没有按时回应：PandaData did not answer within 15 seconds" in outcome.detail
+    missed = _run(feed, tmp_path, now=datetime(2026, 11, 20, 21, 10, 5), write=True)
+    assert missed.status == "missed" and len(http.sent) == 1
+    assert "PandaData 没有按时回应" in json.loads(http.sent[0]["body"])["content"]["text"]

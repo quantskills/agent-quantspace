@@ -14,10 +14,13 @@ A workflow loads its bars with :func:`load_daily_bars` and hands
 ``daily_main``. Until every symbol's cut-off bar is there, :func:`load_daily_bars` raises
 :class:`DailyNotReady`, which the run reports as ``stale`` so the next time tries again.
 
-Measured on 2026-11-20 against PandaData's daily bars: the 1-minute bars of 510300.SH and
-000001.SZ add up to the day's open, high, low, close and volume exactly; rebar's RB2701
-matches the high and close, but Sina's bars leave out the night session's opening auction
-(open 2988 against 2990, low 2988 against 2986) and 15% of the volume.
+Where today's 1-minute bars come from is decided symbol by symbol
+(:func:`skills.ingest.intraday.resolve_sources`): PandaData for stocks, ETFs and futures,
+Sina for LOFs, unless the run or the workflow names a source. A fund's ex-date is read from
+Sina's quote whatever the source (:func:`_fund_pre_closes`); stocks and futures never ask Sina
+by default. PandaData has a bar for every
+minute, so its 14:50 bar is simply waited for. Sina leaves out minutes without trades and,
+for futures, the night session's opening auction and part of the volume.
 """
 
 from __future__ import annotations
@@ -30,6 +33,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from skills.ingest.intraday import SOURCE_NAMES, fetch_bars, resolve_sources
+
 from .history import (
     BAR_FIELDS,
     adjustment_factors,
@@ -40,7 +45,7 @@ from .history import (
     today_factors,
 )
 from .runner import DataNotReady, LiveInputs
-from .spec import INTRADAY_SOURCES, Instrument
+from .spec import Instrument
 
 # The bar whose close stands in for the day's close, and the scheduled run times after it.
 CUTOFF = time(14, 50)
@@ -50,15 +55,10 @@ RUN_TIMES = ("14:51", "14:53", "14:55")
 ZONE = ZoneInfo("Asia/Shanghai")
 # A trading day's bars end after the previous trading day's day session, which ends by then.
 SESSION_GAP = time(15, 30)
-# The run's intraday source when a workflow does not pass one: daily_main sets it from
-# --intraday-source (``akshare`` when absent).
-INTRADAY_SOURCE: ContextVar[str] = ContextVar("intraday_source", default="akshare")
-SOURCE_NAMES = {"akshare": "新浪", "tqsdk": "天勤"}
-BAR_ORIGINS = {
-    "akshare": "新浪 1 分钟线",
-    "tqsdk": "天勤 1 分钟线",
-    "tqsdk+akshare": "1 分钟线（期货来自天勤，股票和基金来自新浪）",
-}
+# The run's --intraday-source, set by daily_main; it wins over the source a workflow passes.
+INTRADAY_SOURCE: ContextVar[str | None] = ContextVar("intraday_source", default=None)
+# A source's symbols are named in the message up to this many, counted beyond.
+NAMED_SYMBOLS = 5
 
 
 def _now() -> datetime:
@@ -68,6 +68,10 @@ def _now() -> datetime:
 
 class DailyNotReady(DataNotReady):
     """Today's cut-off price is not available yet; the run is ``stale`` and retried."""
+
+
+def _named(symbols: Sequence[str]) -> str:
+    return "、".join(symbols) if len(symbols) <= NAMED_SYMBOLS else f"{len(symbols)} 个标的"
 
 
 @dataclass(frozen=True)
@@ -89,8 +93,10 @@ class DailyBars:
     multipliers: dict[str, float] = field(default_factory=dict)
     factors: dict[str, float] = field(default_factory=dict)
     suspended: tuple[str, ...] = ()
-    # Where today's 1-minute bars came from: a key of :data:`BAR_ORIGINS`.
-    source: str = "akshare"
+    # Funds whose ex-date check used the previous close of Sina's quote.
+    sina_pre_close: tuple[str, ...] = ()
+    # Where each symbol's 1-minute bars of today came from: pandadata, akshare or tqsdk.
+    sources: dict[str, str] = field(default_factory=dict)
 
     @property
     def close(self) -> pd.DataFrame:
@@ -103,8 +109,7 @@ class DailyBars:
     @property
     def notes(self) -> list[str]:
         """Message lines: where today's close came from, contracts, suspended symbols."""
-        origin = BAR_ORIGINS[self.source]
-        lines = [f"- 当日收盘价取 {self.cutoff:%H:%M} 的价格，当天 K 线由{origin}聚合"]
+        lines = [f"- 当日收盘价取 {self.cutoff:%H:%M} 的价格，当天 K 线由{self._origin()}聚合"]
         lines += [
             f"- {symbol} 当前对应 {contract}"
             for symbol, contract in self.contracts.items()
@@ -112,7 +117,19 @@ class DailyBars:
         ]
         if self.suspended:
             lines.append("- 截至收盘价时刻没有成交（按前收盘价）：" + "、".join(self.suspended))
+        if self.sina_pre_close:
+            lines.append("- 基金今天是否除权除息，按新浪报价的前收盘价判断")
         return ["说明：", *lines]
+
+    def _origin(self) -> str:
+        """The sources of today's bars, with the symbols of each when there are several."""
+        groups: dict[str, list[str]] = {}
+        for symbol in self.symbols:
+            groups.setdefault(self.sources[symbol], []).append(symbol)
+        if len(groups) == 1:
+            return f" {SOURCE_NAMES[next(iter(groups))]} 1 分钟线"
+        parts = [f"{SOURCE_NAMES[source]}：{_named(names)}" for source, names in groups.items()]
+        return f" 1 分钟线（{'；'.join(parts)}）"
 
     def inputs(self, weights: pd.DataFrame) -> LiveInputs:
         """What ``daily_main`` needs: the weights, today's sizing prices and the notes."""
@@ -137,25 +154,30 @@ def _instruments(items: Sequence[Instrument | str], asset: str | None) -> list[I
     return out
 
 
-def _pre_closes(client, names, kind, trade_date, quotes) -> dict[str, float]:
-    """The exchange's previous close for ``trade_date``: PandaData's once the day is
-    published, else today's Sina quote. Raises :class:`DailyNotReady` without one."""
-    from skills.ingest.akshare_bars import fetch_sina_quotes
+def _fund_pre_closes(client, names, trade_date, quotes) -> tuple[dict[str, float], list[str]]:
+    """The exchange's previous close of funds for ``trade_date``, and whose came from Sina.
 
+    It tells an ex-date, and for that alone the run asks Sina, wherever the prices come
+    from. PandaData's bar of the day has it only once the day is published
+    (``cum_adj_factor`` is filled in): while the market is open its ``pre_close`` repeats
+    yesterday's close even on an ex-date (560720.SH on 2026-12-25: 1.036, the reference
+    price was 1.027), and its fund dividends come out in the evening. Raises
+    :class:`DailyNotReady` when Sina has no quote of the day.
+    """
     stamp = trade_date.strftime("%Y%m%d")
-    if kind == "fund":
-        table = client.get_fund_daily(stamp, stamp, symbol=list(names))
-    else:
-        table = client.fetch_market_data(list(names), stamp, stamp, type="stock")
+    table = client.get_fund_daily(stamp, stamp, symbol=list(names))
     found = {}
-    if table is not None and not table.empty and "pre_close" in table:
+    if table is not None and not table.empty:
         for row in table.itertuples():
-            if str(row.date).replace("-", "")[:8] == stamp and row.pre_close:
+            day, factor = str(row.date).replace("-", "")[:8], float(row.cum_adj_factor or 0)
+            if day == stamp and factor > 0 and float(row.pre_close or 0) > 0:
                 found[str(row.symbol)] = float(row.pre_close)
     missing = [name for name in names if name not in found]
     if not missing:
-        return found
-    got, errors = (quotes or fetch_sina_quotes)(missing)
+        return found, []
+    if quotes is None:
+        from skills.ingest.akshare_bars import fetch_sina_quotes as quotes
+    got, errors = quotes(missing)
     waiting = []
     for name in missing:
         quote = got.get(name)
@@ -164,12 +186,15 @@ def _pre_closes(client, names, kind, trade_date, quotes) -> dict[str, float]:
         else:
             waiting.append(f"{name}：{errors.get(name) or (quote and quote.date) or '无报价'}")
     if waiting:
-        raise DailyNotReady("新浪没有今天的前收盘价：" + "；".join(waiting[:3]))
-    return found
+        raise DailyNotReady(
+            "新浪没有今天的前收盘价，无法判断基金今天是否除权除息：" + "；".join(waiting[:3])
+        )
+    return found, missing
 
 
-# Sina has no bar for a minute without trades. When the cut-off bar is missing, the bars
-# before it stand for the day once a later bar is out or this long has passed.
+# Sina and TqSdk have no bar for a minute without trades. When their cut-off bar is missing,
+# the bars before it stand for the day once a later bar is out or this long has passed.
+# PandaData has a bar for every minute, so a missing one is late, however long it takes.
 SETTLE = {
     "future": timedelta(minutes=5),
     "stock": timedelta(minutes=2),
@@ -184,7 +209,9 @@ def _today_bar(
 
     None while the minute ending at ``at`` may still come: it is not there, no later bar
     is, and the minute has not ``settled``. Otherwise the close is the last trade at or
-    before the cut-off.
+    before the cut-off. Minutes without trades, which PandaData fills with the last price,
+    do not count toward the open, high and low; a day of only such minutes is flat at that
+    price with no volume.
     """
     day = bars[(bars["eob"] > pd.Timestamp(since)) & (bars["eob"] <= pd.Timestamp(at))]
     day = day.sort_values("eob")
@@ -194,6 +221,8 @@ def _today_bar(
     later = bool((bars["eob"] > pd.Timestamp(at)).any())
     if not (done or later or settled):
         return None
+    traded = day[day["volume"] > 0]
+    day = day.tail(1) if traded.empty else traded
     return {
         "open": float(day["open"].iloc[0]),
         "high": float(day["high"].max()),
@@ -201,41 +230,6 @@ def _today_bar(
         "close": float(day["close"].iloc[-1]),
         "volume": float(day["volume"].sum()),
     }
-
-
-def _used(items: Sequence[Instrument], source: str) -> str:
-    """The key of :data:`BAR_ORIGINS` for what ``source`` fetched for ``items``."""
-    futures = any(item.asset == "future" for item in items)
-    if source != "tqsdk" or not futures:
-        return "akshare"
-    return "tqsdk" if all(item.asset == "future" for item in items) else "tqsdk+akshare"
-
-
-def _today_minutes(items, contracts, source, now, *, pause, akshare, tqsdk):
-    """Today's 1-minute bars: futures from ``source``, stocks and funds from Sina.
-
-    TqSdk's bars before the ticks it keeps are its own K lines; where they meet the ticks
-    one tick's volume may count twice, a few contracts in a day.
-    """
-    from skills.ingest.akshare_bars import IntradayBars, fetch_intraday_bars
-
-    futures = sorted({contracts[item.symbol] for item in items if item.asset == "future"})
-    others = sorted({contracts[item.symbol] for item in items if item.asset != "future"})
-    if source != "tqsdk" or not futures:
-        wanted = sorted(set(contracts.values()))
-        return fetch_intraday_bars(wanted, "1m", now=now, pause=pause, akshare=akshare)
-    from skills.ingest.tqsdk_bars import connect, fetch_tq_bars
-
-    parts = [fetch_tq_bars(futures, "1m", now=now, connector=tqsdk or connect)]
-    if others:
-        parts.append(fetch_intraday_bars(others, "1m", now=now, pause=pause, akshare=akshare))
-    return IntradayBars(
-        bars=pd.concat([part.bars for part in parts], ignore_index=True),
-        frequency="1m",
-        as_of=parts[0].as_of,
-        codes={key: value for part in parts for key, value in part.codes.items()},
-        errors={key: value for part in parts for key, value in part.errors.items()},
-    )
 
 
 def load_daily_bars(
@@ -258,28 +252,30 @@ def load_daily_bars(
 
     ``instruments`` are :class:`Instrument` or symbols of one ``asset``. ``adjust`` is
     ``post`` (stocks and funds signal on backward-adjusted prices) or ``none``. Raises
-    :class:`DailyNotReady` while a cut-off bar is missing, while today's previous close
-    is unknown, or when a stock goes ex today with neither a published factor nor a
-    changed previous close. Sina has no bar for a minute without trades, so the close is
-    the last trade at or before the cut-off once a later bar is out or :data:`SETTLE`
-    has passed; a stock or fund with no trade today keeps the previous close with no
-    volume (``suspended``), as PandaData's bar of such a day does. Today's factor follows the exchange's previous close (see
-    :func:`~skills.live_trade.history.today_factors`), from PandaData once the day is
-    published and from Sina's quote (``quotes``, default
-    :func:`~skills.ingest.akshare_bars.fetch_sina_quotes`) before.
+    :class:`DailyNotReady` while a cut-off bar is missing, while Sina's previous close of a
+    fund is, or when a stock goes ex today and PandaData has not published its
+    factor. The close is the last trade at or before the cut-off: PandaData has a bar for
+    every minute, Sina and TqSdk only for minutes with trades, so theirs counts once a later
+    bar is out or :data:`SETTLE` has passed. A stock or fund with no trade today keeps the
+    previous close with no volume (``suspended``), as PandaData's bar of such a day does.
+    Today's factor is :func:`~skills.live_trade.history.today_factors`'s: PandaData's event
+    for stocks, the exchange's previous close for funds, from PandaData's bar once the day
+    is published and from Sina's quote before (``sina_pre_close``; ``quotes`` replaces
+    :func:`~skills.ingest.akshare_bars.fetch_sina_quotes`, which needs no AKShare).
 
-    ``source`` picks where today's 1-minute bars of futures come from: ``akshare`` (Sina)
-    or ``tqsdk`` (TqSdk, ``tqsdk`` is its login for tests); stocks and funds always come
-    from Sina. None takes the run's ``--intraday-source`` (:data:`INTRADAY_SOURCE`).
+    ``source`` picks where today's 1-minute bars come from, in any form
+    :func:`~skills.ingest.intraday.parse_choice` reads: ``pandadata``, ``akshare`` (Sina) or
+    ``tqsdk`` (futures only) for every symbol, or by kind such as ``etf=akshare``. The run's
+    ``--intraday-source`` (:data:`INTRADAY_SOURCE`) wins over it; without either each symbol
+    takes its default: PandaData, Sina for LOFs. A source that does not cover a symbol raises
+    ``ValueError``; one that fails makes the run wait and is never replaced. ``akshare`` and
+    ``tqsdk`` stand in for the packages in tests.
     """
     from .feeds import load_calendar
 
-    source = source or INTRADAY_SOURCE.get()
-    if source not in INTRADAY_SOURCES:
-        raise ValueError(f"source must be one of {list(INTRADAY_SOURCES)}, not {source!r}")
-
     items = _instruments(instruments, asset)
     symbols = [item.symbol for item in items]
+    sources = resolve_sources(symbols, INTRADAY_SOURCE.get() or source)
     first = pd.Timestamp(start).date()
     calendar = load_calendar(client, trade_date)
     if not calendar.is_trading_day(trade_date):
@@ -291,13 +287,17 @@ def load_daily_bars(
     for item in items:
         groups.setdefault(item.asset, []).append(item)
     factors: dict[str, float] = {}
+    # What a symbol without a trade today is worth: its last close, less today's dividend.
     previous_close: dict[str, float] = {}
+    sina_pre_close: list[str] = []
     for kind, members in groups.items():
         names = [item.symbol for item in members]
         raw = daily_bars(client, names, kind, first, previous)
         raw_parts.append(raw)
         if kind == "future" or adjust == "none":
             adjusted_parts.append(raw)
+            last_row = close_table(raw, names).ffill().iloc[-1]
+            previous_close.update(last_row.astype(float).to_dict())
             factors.update(dict.fromkeys(names, 1.0))
             continue
         post = daily_bars(client, names, kind, first, previous, adjust="post")
@@ -310,14 +310,17 @@ def load_daily_bars(
                 raise ValueError(f"PandaData returned no daily bars to adjust {name}")
             last[name] = by_day[max(by_day)]
             before[name] = float(raw_close[name].dropna().iloc[-1])
-        pre = _pre_closes(client, names, kind, trade_date, quotes)
-        previous_close.update(pre)
+        pre = {}
+        if kind == "fund":
+            pre, sina_pre_close = _fund_pre_closes(client, names, trade_date, quotes)
         today, halted = today_factors(
             client, members, last, trade_date, last_closes=before, pre_closes=pre
         )
         if halted:
             raise DailyNotReady("；".join(f"{name}：{text}" for name, text in halted.items()))
         factors.update(today)
+        previous_close.update({name: before[name] * last[name] / today[name] for name in names})
+        previous_close.update(pre)
     raw = pd.concat(raw_parts).sort_index()
     adjusted = pd.concat(adjusted_parts).sort_index()
     reached = pd.Timestamp(raw.index.get_level_values("eob").max()).date()
@@ -329,38 +332,48 @@ def load_daily_bars(
     multipliers = contract_multipliers(client, futures) if futures else {}
     at = datetime.combine(trade_date, cutoff)
     when = now or _now()
-    fetched = _today_minutes(
-        items, contracts, source, when, pause=pause, akshare=akshare, tqsdk=tqsdk
+    fetched = fetch_bars(
+        {contracts[symbol]: name for symbol, name in sources.items()},
+        "1m",
+        now=when,
+        trading_date=trade_date,
+        client=client,
+        akshare=akshare,
+        tqsdk=tqsdk,
+        pause=pause,
     )
     since = datetime.combine(previous, SESSION_GAP)
-    today_rows, waiting, suspended = {}, [], []
+    today_rows, waiting, suspended = {}, {}, []
     for item in items:
         contract = contracts[item.symbol]
         mine = fetched.bars[fetched.bars["symbol"] == contract]
-        settled = when >= at + SETTLE[item.asset]
+        panda = sources[item.symbol] == "pandadata"
+        settled = not panda and when >= at + SETTLE[item.asset]
         bar = _today_bar(mine, since, at, settled)
         if bar is not None:
+            if bar["volume"] == 0 and item.asset != "future":
+                suspended.append(item.symbol)
             today_rows[item.symbol] = bar
             continue
         session = mine[(mine["eob"] > pd.Timestamp(since)) & (mine["eob"] <= pd.Timestamp(at))]
         if contract in fetched.errors:
-            waiting.append(f"{contract}：{fetched.errors[contract]}")
+            waiting[item.symbol] = f"{contract}：{fetched.errors[contract]}"
+        elif contract in fetched.unanswered:
+            waiting[item.symbol] = f"{contract}：没有按时回应：{fetched.unanswered[contract]}"
         elif session.empty and item.asset != "future" and settled:
             # No trade today: the day keeps the previous close, as PandaData's bar does.
-            price = previous_close.get(item.symbol)
-            if price is None:
-                waiting.append(f"{contract}：今天没有成交，也没有前收盘价")
-                continue
+            price = previous_close[item.symbol]
             suspended.append(item.symbol)
             today_rows[item.symbol] = dict.fromkeys(("open", "high", "low", "close"), price)
             today_rows[item.symbol]["volume"] = 0.0
         else:
             newest = pd.Timestamp(session["eob"].max()) if len(session) else None
-            waiting.append(f"{contract}：最新 1 分钟 K 线 {newest or '无'}")
+            waiting[item.symbol] = f"{contract}：最新 1 分钟 K 线 {newest or '无'}"
     if waiting:
-        shown = "；".join(waiting[:3]) + ("……" if len(waiting) > 3 else "")
+        behind = "、".join(dict.fromkeys(SOURCE_NAMES[sources[symbol]] for symbol in waiting))
+        shown = "；".join(list(waiting.values())[:3]) + ("……" if len(waiting) > 3 else "")
         raise DailyNotReady(
-            f"{SOURCE_NAMES[source]}还没有 {at:%H:%M} 的 K 线（{len(waiting)}/{len(items)} 个）：{shown}"
+            f"{behind} 还没有 {at:%H:%M} 的 K 线（{len(waiting)}/{len(items)} 个）：{shown}"
         )
     day = pd.Timestamp(trade_date)
     raw_today = pd.DataFrame.from_dict(today_rows, orient="index")[BAR_FIELDS]
@@ -382,7 +395,8 @@ def load_daily_bars(
         multipliers=multipliers,
         factors=factors,
         suspended=tuple(suspended),
-        source=_used(items, source),
+        sina_pre_close=tuple(sina_pre_close),
+        sources=sources,
     )
 
 

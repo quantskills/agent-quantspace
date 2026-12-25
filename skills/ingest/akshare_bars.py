@@ -1,9 +1,9 @@
 """Today's intraday bars from Sina through AKShare, in PandaData codes.
 
-PandaData publishes minute bars once a day after the close, so during the session the
-bars of the current day come from Sina's minute-bar pages through AKShare. Callers pass
-and receive PandaData codes (``000001.SZ``, ``RB2701.SHF``, ``CF2701.CZC``); the Sina codes
-(``sz000001``, ``RB2701``, ``CF2701``) never leave this module.
+The default for LOFs, which PandaData has no intraday bars of, and a choice for everything
+else (:mod:`skills.ingest.intraday`). Callers pass and receive PandaData codes
+(``000001.SZ``, ``RB2701.SHF``, ``CF2701.CZC``); the Sina codes (``sz000001``,
+``RB2701``, ``CF2701``) never leave this module.
 
 Sina returns the most recent bars only (1970 stock bars, 1023 futures bars per request),
 unadjusted, labelled by the bar's end time like PandaData. It also returns bars that have
@@ -17,37 +17,26 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .intraday import (
+    COLUMNS,
+    FREQUENCIES,
+    FUTURES_SUFFIXES,
+    IntradayBars,
+    IntradayDependencyError,
+)
+
 SOURCE = "akshare_sina"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
-# Bar interval -> AKShare ``period`` argument.
-FREQUENCIES = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "60m": "60"}
 STOCK_PREFIXES = {"SH": "sh", "SZ": "sz", "BJ": "bj"}
-FUTURES_SUFFIXES = frozenset({"SHF", "DCE", "CZC", "CFE", "INE", "GFE"})
-COLUMNS = [
-    "symbol",
-    "eob",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "amount",
-    "open_interest",
-    "source",
-]
 INSTALL_HINT = "uv sync --extra akshare"
 _FUTURE_CODE = re.compile(r"([A-Za-z]{1,2})(\d{3,4})")
-
-
-class IntradayDependencyError(ImportError):
-    """AKShare is not installed."""
 
 
 def _czc_year(digit: str, today: date) -> str:
@@ -132,21 +121,6 @@ def _normalize(raw: pd.DataFrame, kind: str, symbol: str) -> pd.DataFrame:
     return frame.drop_duplicates("eob", keep="last").sort_values("eob").reset_index(drop=True)
 
 
-@dataclass(frozen=True)
-class IntradayBars:
-    """Finished bars of the requested symbols plus what went wrong per symbol.
-
-    ``unfinished`` counts the bars dropped per symbol because they end after ``as_of``.
-    """
-
-    bars: pd.DataFrame
-    frequency: str
-    as_of: datetime
-    codes: dict[str, str] = field(default_factory=dict)
-    errors: dict[str, str] = field(default_factory=dict)
-    unfinished: dict[str, int] = field(default_factory=dict)
-
-
 def fetch_intraday_bars(
     symbols: Iterable[str],
     frequency: str = "5m",
@@ -227,8 +201,8 @@ def fetch_sina_quotes(
     """Real-time quotes of stocks and funds in one request; ``(quotes, errors)`` by symbol.
 
     On an ex-date the exchange's previous close (``pre_close``) is the ex-dividend
-    reference price, not yesterday's close, so it tells today's adjustment before PandaData
-    publishes it.
+    reference price, not yesterday's close, so it tells today's adjustment of a LOF, whose
+    daily bar PandaData publishes only after the close.
     """
     import requests
 
@@ -281,12 +255,8 @@ def fetch_sina_quotes(
 
 
 __all__ = [
-    "COLUMNS",
-    "FREQUENCIES",
     "INSTALL_HINT",
     "SOURCE",
-    "IntradayBars",
-    "IntradayDependencyError",
     "SinaQuote",
     "fetch_intraday_bars",
     "fetch_sina_quotes",

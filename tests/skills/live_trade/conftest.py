@@ -26,6 +26,14 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("PANDA_LIVE_CLI", raising=False)
 
 
+@pytest.fixture
+def only_panda(monkeypatch):
+    """Nothing but PandaData may be imported or asked."""
+    from .fakes import forbid_other_sources
+
+    forbid_other_sources(monkeypatch)
+
+
 def _response(request, status_code: int, content: bytes):
     import requests
     from requests.structures import CaseInsensitiveDict

@@ -1501,7 +1501,7 @@ def future_ticks(args: FutureTicksInput) -> CommandResult:
 
 
 # ---------------------------------------------------------------------------
-# Intraday bars: Sina through AKShare, or futures from TqSdk ticks
+# Intraday bars: PandaData, Sina through AKShare, or futures from TqSdk ticks
 # ---------------------------------------------------------------------------
 
 
@@ -1512,26 +1512,31 @@ class IntradayInput(OutputOptions):
         "contracts, such as 000001.SZ, 510300.SH, RB2701.SHF, CF2701.CZC; comma-separate.",
     )
     freq: Literal["1m", "5m", "15m", "30m", "60m"] = Field(
-        "5m", description="Bar interval; bars are unadjusted and labelled by end time."
+        "5m",
+        description="Bar interval; bars are unadjusted and labelled by end time. PandaData "
+        "has no 30m, and only 1m for indexes.",
     )
     pause: float = Field(
         1.0,
         ge=0,
         le=10,
-        description="Seconds to wait between symbols, to stay under Sina's limits.",
+        description="Seconds to wait between symbols fetched from Sina, to stay under Sina's limits.",
     )
-    source: Literal["akshare", "tqsdk"] = Field(
-        "akshare",
-        description="akshare: Sina through AKShare. tqsdk: futures only, bars built from TqSdk "
-        "ticks with PandaData's minute boundaries; needs TQ_USERNAME and TQ_PASSWORD in .env.",
+    source: str | None = Field(
+        None,
+        description="pandadata, akshare (Sina) or tqsdk (futures only, bars built from TqSdk "
+        "ticks; needs TQ_USERNAME and TQ_PASSWORD in .env) for every symbol, or by kind such "
+        "as etf=akshare,future=tqsdk (kinds: stock, etf, lof, future, index). Default: "
+        "pandadata, and akshare for LOFs, which PandaData has no intraday bars of. A failing "
+        "source is never replaced by another.",
     )
 
 
 class IntradaySymbol(BaseModel):
     model_config = ConfigDict(extra="forbid")
     symbol: str = Field(description="PandaData code.")
-    sina_code: str | None = Field(description="Code sent to Sina through AKShare.")
-    tq_code: str | None = Field(None, description="Code sent to TqSdk (--source tqsdk).")
+    source: str = Field(description="Where the bars came from: pandadata, akshare or tqsdk.")
+    code: str | None = Field(description="Code sent to that source.")
     rows: int = Field(description="Finished bars returned.")
     first: str | None = Field(description="First bar end time.")
     last: str | None = Field(description="Last finished bar end time.")
@@ -1541,7 +1546,7 @@ class IntradaySymbol(BaseModel):
 
 class IntradayOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: str = Field(description="Data source tag written to the source column.")
+    source: str = Field(description="Tags in the source column, joined with +.")
     frequency: str = Field(description="Bar interval.")
     as_of: str = Field(description="Time that decided which bars had finished (Asia/Shanghai).")
     rows: int = Field(description="Rows in the combined table.")
@@ -1551,32 +1556,46 @@ class IntradayOutput(BaseModel):
 
 
 def intraday(args: IntradayInput) -> CommandResult:
-    from skills.ingest import tqsdk_bars
-    from skills.ingest.akshare_bars import (
-        INSTALL_HINT,
+    from skills.ingest import akshare_bars, tqsdk_bars
+    from skills.ingest.intraday import (
         IntradayDependencyError,
-        fetch_intraday_bars,
-        sina_code,
+        fetch_bars,
+        resolve_sources,
     )
+    from skills.ingest.panda_bars import check_request, live_client
 
-    tq = args.source == "tqsdk"
     symbols = _items(args.symbols)
+    checks = {"akshare": akshare_bars.sina_code, "tqsdk": tqsdk_bars.tq_code}
     problems = []
-    for symbol in symbols:
-        try:
-            (tqsdk_bars.tq_code if tq else sina_code)(symbol)
-        except ValueError as exc:
-            problems.append(str(exc))
-    if problems:
-        raise CLIError("INVALID_INPUT", "; ".join(problems))
-    _prepare_output(args)
     try:
-        if tq:
-            result = tqsdk_bars.fetch_tq_bars(symbols, args.freq)
-        else:
-            result = fetch_intraday_bars(symbols, args.freq, pause=args.pause)
+        sources = resolve_sources(symbols, args.source)
+    except ValueError as exc:
+        raise CLIError("INVALID_INPUT", str(exc)) from exc
+    for symbol, source in sources.items():
+        try:
+            if source in checks:
+                checks[source](symbol)
+            else:
+                check_request([symbol], args.freq)
+        except ValueError as exc:
+            hint = "" if source != "pandadata" or "_" in symbol else " (or --source akshare)"
+            problems.append(f"{exc}{hint}")
+    if problems:
+        raise CLIError("INVALID_INPUT", "; ".join(dict.fromkeys(problems)))
+    _prepare_output(args)
+    client = None
+    if "pandadata" in sources.values():
+        _require_sdk()
+        client = live_client()
+        _require_credentials()
+    try:
+        result = fetch_bars(sources, args.freq, client=client, pause=args.pause)
     except IntradayDependencyError as exc:
-        hint = tqsdk_bars.INSTALL_HINT if tq else INSTALL_HINT
+        hint = next(
+            text
+            for text in (tqsdk_bars.INSTALL_HINT, akshare_bars.INSTALL_HINT)
+            if text in str(exc)
+        )
         raise CLIError("MISSING_DEPENDENCY", str(exc), 3, hint=hint) from exc
     except tqsdk_bars.TqCredentialsMissing as exc:
         raise CLIError(
@@ -1584,40 +1603,44 @@ def intraday(args: IntradayInput) -> CommandResult:
         ) from exc
     bars = result.bars
     summaries = []
-    for symbol in symbols:
+    errors = {**result.errors, **result.unanswered}
+    for symbol, source in sources.items():
         rows = bars.loc[bars["symbol"] == symbol, "eob"]
+        if rows.empty:
+            errors.setdefault(
+                symbol, f"{source} has no finished {args.freq} bars of the current trading day"
+            )
         summaries.append(
             IntradaySymbol(
                 symbol=symbol,
-                sina_code=None if tq else result.codes.get(symbol),
-                tq_code=result.codes.get(symbol) if tq else None,
+                source=source,
+                code=result.codes.get(symbol),
                 rows=len(rows),
                 first=str(rows.min()) if len(rows) else None,
                 last=str(rows.max()) if len(rows) else None,
                 unfinished=result.unfinished.get(symbol, 0),
-                error=result.errors.get(symbol),
+                error=errors.get(symbol),
             )
         )
     if bars.empty:
         raise CLIError(
             "UPSTREAM_ERROR",
-            f"{'TqSdk' if tq else 'AKShare'} returned no finished bars: "
-            + "; ".join(f"{name}: {text}" for name, text in result.errors.items()),
+            "No finished bars: " + "; ".join(f"{name}: {text}" for name, text in errors.items()),
             4,
         )
     artifacts = _write_output(bars, args, "intraday")
     return CommandResult(
         data=IntradayOutput(
-            source=bars["source"].iloc[0],
+            source="+".join(sorted(set(bars["source"]))),
             frequency=args.freq,
-            as_of=result.as_of.isoformat(timespec="seconds" if tq else "minutes"),
+            as_of=result.as_of.isoformat(timespec="seconds"),
             rows=len(bars),
             symbols=summaries,
             output=artifacts[0].path if artifacts else None,
             preview=json_safe(bars.tail(args.preview).to_dict("records")),
         ),
         artifacts=artifacts,
-        warnings=[f"{name}: {text}" for name, text in result.errors.items()],
+        warnings=[f"{name}: {text}" for name, text in errors.items()],
     )
 
 
@@ -1651,8 +1674,8 @@ COMMANDS = [
         IntradayInput,
         IntradayOutput,
         intraday,
-        "Fetch today's finished intraday bars (unadjusted): Sina through AKShare, or "
-        "futures built from TqSdk ticks with --source tqsdk.",
+        "Fetch today's finished intraday bars (unadjusted) from PandaData (LOFs from Sina); "
+        "--source picks Sina or TqSdk instead.",
         side_effects=NETWORK_OUTPUT,
     ),
     Command(

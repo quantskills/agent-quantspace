@@ -1,4 +1,4 @@
-"""MinuteFeed: the pre-open refresh from PandaData and today's bars from AKShare (Sina)."""
+"""MinuteFeed: the pre-open refresh from PandaData and today's bars from each source."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from skills.live_trade.feeds import (
 
 from .fakes import (
     CALENDAR,
+    EQUITY_PANDA_SPEC,
     EQUITY_SPEC,
     FRIDAY,
     MONDAY,
+    RB_PANDA_SPEC,
     RB_SPEC,
     TUESDAY,
     FakePandaData,
@@ -111,12 +113,12 @@ def test_next_refresh_compares_then_replaces_the_akshare_bars(tmp_path):
     report = feed.refresh(TUESDAY, now=datetime(2026, 11, 23, 18, 0))
 
     (comparison,) = report.comparisons
-    assert (comparison.trading_date, comparison.akshare_bars, comparison.compared) == (
+    assert (comparison.trading_date, comparison.intraday_bars, comparison.compared) == (
         "2026-11-23",
         2,
         2,
     )
-    assert (comparison.pandadata_bars, comparison.missing_in_akshare) == (69, 67)
+    assert (comparison.pandadata_bars, comparison.missing_in_intraday) == (69, 67)
     assert (comparison.close_differs, comparison.max_close_diff) == (1, 4.0)
     saved = json.loads((feed.root / "reconcile" / "2026-11-23.bars.json").read_text())
     assert saved["bars"][0]["close_differs"] == 1
@@ -224,3 +226,77 @@ def test_a_tqsdk_feed_builds_bars_from_ticks_seconds_after_they_end(tmp_path):
     assert list(night["volume"]) == [1500.0, 500.0] and list(night["open"]) == [3000.0, 3004.0]
     assert set(night["source"]) == {"tqsdk_tick"} and set(night["trading_date"]) == {"2026-11-23"}
     assert tq.closed and [call[0] for call in tq.calls] == ["ticks", "klines"]
+
+
+# --------------------------------------------------------------------------- PandaData, the default
+
+
+def test_the_default_feed_takes_todays_bars_from_pandadata_by_trading_date(tmp_path, only_panda):
+    client = FakePandaData()
+    client.add(
+        "RB2701.SHF",
+        (datetime(2026, 11, 20, 15, 0), 2999.0),  # Friday's trading day
+        (datetime(2026, 11, 20, 21, 5), 3001.0),
+        (datetime(2026, 11, 20, 21, 10), 3002.0),
+        (datetime(2026, 11, 20, 21, 15), 3003.0),  # not finished at 21:10:05
+    )
+    feed = MinuteFeed(RB_PANDA_SPEC, client, data_root=tmp_path)
+    state = feed.refresh(MONDAY, now=datetime(2026, 11, 20, 18, 0)).state
+    assert (state.delay_seconds, state.deadline_seconds) == (5, 305)
+
+    update = feed.update(datetime(2026, 11, 20, 21, 10, 5))
+
+    assert client.calls[-1] == ("minute", ["RB2701.SHF"], "20261123", "20261123", "future", "5m")
+    assert update.added == {"RB_DOMINANT.SHF": 2} and update.errors == {}
+    night = _stored(feed, "RB_DOMINANT.SHF").loc["2026-11-20 21:05":]
+    assert list(night["close"]) == [3001.0, 3002.0]
+    assert set(night["source"]) == {"pandadata_intraday"}
+
+
+def test_pandadata_bars_of_the_session_are_compared_with_the_ones_after_the_close(tmp_path):
+    client = FakePandaData()
+    client.add(
+        "RB2701.SHF",
+        (datetime(2026, 11, 20, 21, 5), 3000.0),
+        (datetime(2026, 11, 20, 21, 10), 3004.0),  # after the close PandaData says 3000
+    )
+    feed = MinuteFeed(RB_PANDA_SPEC, client, data_root=tmp_path)
+    feed.refresh(MONDAY, now=datetime(2026, 11, 20, 18, 0))
+    feed.update(datetime(2026, 11, 20, 21, 10, 5))
+
+    (comparison,) = feed.refresh(TUESDAY, now=datetime(2026, 11, 23, 18, 0)).comparisons
+
+    assert comparison.source == "pandadata_intraday"
+    assert (comparison.compared, comparison.close_differs, comparison.max_close_diff) == (2, 1, 4.0)
+    assert set(_stored(feed, "RB_DOMINANT.SHF")["source"]) == {PANDADATA}
+
+
+def test_a_late_pandadata_bar_is_no_error_and_a_failed_request_is(tmp_path, only_panda):
+    client = FakePandaData()
+    client.add("601998.SH", (datetime(2026, 11, 20, 9, 35), 9.5))
+    feed = MinuteFeed(EQUITY_PANDA_SPEC, client, data_root=tmp_path)
+    feed.refresh(FRIDAY, now=datetime(2026, 11, 20, 8, 30))
+
+    late = feed.update(datetime(2026, 11, 20, 9, 35, 5))
+    assert late.errors == {} and late.latest["510300.SH"] == "2026-11-19T15:00:00"
+    assert late.latest["601998.SH"] == "2026-11-20T09:35:00"
+
+    client.failing.add("510300.SH")
+    failed = feed.update(datetime(2026, 11, 20, 9, 35, 15))
+    assert failed.errors == {"510300.SH": "ConnectionError: PandaData closed the connection"}
+
+
+def test_a_minute_strategy_mixes_sources_by_kind(tmp_path):
+    client, sina = FakePandaData(), FakeSina()
+    client.add("601998.SH", (datetime(2026, 11, 20, 9, 35), 9.5))
+    sina.add("sh510300", (datetime(2026, 11, 20, 9, 35), 4.0))
+    spec = EQUITY_SPEC.with_source("etf=akshare")
+    feed = MinuteFeed(spec, client, data_root=tmp_path, akshare=sina, pause=0)
+    state = feed.refresh(FRIDAY, now=datetime(2026, 11, 20, 8, 30)).state
+
+    update = feed.update(datetime(2026, 11, 20, 9, 35, 40))
+
+    assert state.delay_seconds == 40  # the slower source sets it
+    assert update.added == {"601998.SH": 1, "510300.SH": 1} and sina.calls == ["sh510300"]
+    assert _stored(feed, "601998.SH")["source"].iloc[-1] == "pandadata_intraday"
+    assert _stored(feed, "510300.SH")["source"].iloc[-1] == "akshare_sina"

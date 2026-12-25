@@ -4,7 +4,7 @@ Futures go to the PandaAI live-trading client through its bundled CLI; other sym
 pushed to IM webhooks through Apprise. Daily runs live in ``runner`` and ``scheduler``,
 their 14:50 closes in ``daily``; minute-level runs in ``spec``, ``clock``, ``feeds`` and
 ``minute``; ``history`` holds the PandaData daily data both share. They are imported from
-their modules because they need PandaData and AKShare; ``execution`` trades a futures
+their modules because they need PandaData; ``execution`` trades a futures
 target, daily or minute, on a SimNow account through the client CLI.
 """
 

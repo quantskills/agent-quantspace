@@ -1,6 +1,6 @@
 ---
 name: live-trade
-description: Take a strategy's latest target weights live or to paper trading. Diff them against the last delivered target, size percent targets into contracts or board lots (lots strategies give whole lots directly), and push the rebalance signal to IM webhooks (WeCom, Feishu, Slack, Discord, DingTalk) with `uv run qs live-trade ...`; run daily (signal and trade at 14:50, the 14:50 price as the close) or minute-level (1m-60m) strategy workflows on a cross-platform schedule that refreshes PandaData, takes today's prices during the session from AKShare (Sina) or, for futures, bars built from TqSdk ticks, reconciles them against PandaData the next day, and alerts on failures. Futures go to the PandaAI live-trading client through its bundled `panda-live-trading` CLI.
+description: Take a strategy's latest target weights live or to paper trading. Diff them against the last delivered target, size percent targets into contracts or board lots (lots strategies give whole lots directly), and push the rebalance signal to IM webhooks (WeCom, Feishu, Slack, Discord, DingTalk) with `uv run qs live-trade ...`; run daily (signal and trade at 14:50, the 14:50 price as the close) or minute-level (1m-60m) strategy workflows on a cross-platform schedule that refreshes PandaData, takes today's prices during the session from PandaData (LOFs from Sina through AKShare; Sina or TqSdk on request), reconciles them against PandaData's bars after the close, and alerts on failures. Futures go to the PandaAI live-trading client through its bundled `panda-live-trading` CLI.
 ---
 
 # Live Trade
@@ -18,9 +18,8 @@ Exact options: `uv run qs live-trade <command> --help` or
   recompute targets, push only when the target changed, and alert on errors or
   data that never arrived (`serve`).
 - Run a minute-level strategy (1m to 60m bars of futures, stocks or listed
-  funds) during the session: one signal per bar, from today's bars on Sina
-  through AKShare (or, for futures, bars built from TqSdk ticks), reconciled
-  against PandaData's bars after the close.
+  funds) during the session: one signal per bar, from today's bars on PandaData
+  (LOFs: Sina), reconciled against PandaData's bars after the close.
 - Check that IM channels and the PandaAI client CLI are set up: CLI version,
   client capabilities, and which accounts the CLI may use.
 - Trade a minute-level futures strategy automatically on a SimNow account
@@ -31,15 +30,17 @@ Exact options: `uv run qs live-trade <command> --help` or
 
 ```bash
 uv sync --extra live
-uv sync --extra live --extra panda_data --extra akshare   # minute-level strategies
-uv sync --extra tqsdk                                      # futures bars from TqSdk
+uv sync --extra live --extra panda_data   # live strategies
+uv sync --extra akshare                   # LOFs, or Sina's bars on request
+uv sync --extra tqsdk                     # futures bars from TqSdk on request
 ```
 
 `live` installs Apprise, requests, and APScheduler 3.x; the scheduler runs the
-same way on Windows, Linux, and macOS. Minute-level strategies also need
-PandaData (history, calendar, dominant contracts) and AKShare (today's bars;
-Python 3.11.5 or later). Taking futures bars from TqSdk instead needs a Shinny
-account in `.env` as `TQ_USERNAME` and `TQ_PASSWORD` (see "Today's bars" below).
+same way on Windows, Linux, and macOS. Live strategies also need PandaData
+(history, calendar, dominant contracts, and today's bars of stocks, ETFs and
+futures). LOFs need AKShare (Python 3.11.5 or later). Taking futures bars from
+TqSdk needs a Shinny account in `.env` as `TQ_USERNAME` and `TQ_PASSWORD` (see
+"Today's bars" below).
 
 On Windows (checked on Windows 11, 2026-11-24) the setup is the same; uv brings
 Python 3.11 and the `tzdata` package that `Asia/Shanghai` needs there.
@@ -149,29 +150,40 @@ A daily strategy (stocks, funds or futures) signals and trades at 14:50 of the
 trading day, not after the close: the night session moves prices before the next
 morning. The 14:50 price stands in for the day's close. `load_daily_bars`
 (`skills.live_trade.daily`) takes PandaData's daily bars (open, high, low, close,
-volume) up to the previous trading day and adds today's bar from the Sina 1-minute
+volume) up to the previous trading day and adds today's bar from the 1-minute
 bars of the trading day up to 14:50: the first open, the highest high, the lowest
 low, the 14:50 close and the summed volume; prices times today's
 backward-adjustment factor for stocks and funds, the dominant contract's bars for a
-futures continuous symbol (the night session before belongs to the day). On
-2026-11-20 the 1-minute bars of 510300.SH and 000001.SZ added up to PandaData's day
-exactly; rebar's matched the high and close but Sina leaves out the night
-session's opening auction and 15% of the volume. Today's factor is
-yesterday's unless the exchange's previous close for today (Sina's quote) differs
-from yesterday's close, which happens on an ex-date: then it grows by their ratio
-(PandaData's `ex_cum_factor` when a stock's is already published). PandaData
-publishes no fund dividends, so this is how an ETF's ex-date is caught; it matched
-PandaData's factor within 1.3e-5 on all seven ex-dates of the rotation ETFs since
-2023. Schedule the job at `["14:51", "14:53", "14:55"]`: until every symbol's 14:50
-bar and today's previous close are there the run is `stale` and the next time
-retries, and the last time alerts. Sina has no bar for a minute without trades
-(510170.SH had 82 such minutes on 2026-11-23, 14:50 among them), so the close is the
-last trade at or before 14:50 once a later bar is out or two minutes have passed
-(five for futures). A stock or fund with no trade today keeps the previous close
-with no volume, as PandaData's bar of such a day does, and the message lists it. The matching backtest trades
-at the signal day's close (`trade_at="close", signal_lag=0`). With
-`--capital --account` a futures daily job also trades its target, the same way
-as a minute bar (below).
+futures continuous symbol (the night session before belongs to the day). Each
+symbol's 1-minute bars come from its own source (see "Today's bars"): in the 18-ETF
+rotation, 16 ETFs from PandaData and the LOFs 501018.SH and 164824.SZ from Sina,
+and the message says so.
+
+Today's factor is yesterday's unless today is an ex-date:
+
+- Stocks take PandaData's `ex_cum_factor`, which is out before the ex-date (all 9335
+  events of 2025 and 2026 were). A stock with an announced ex-date and no factor yet
+  makes the run `stale`.
+- Funds compare the exchange's previous close for today with yesterday's close and
+  grow the factor by their ratio when the two differ. While the market is open this
+  previous close comes from Sina's quote, for ETFs too: the `pre_close` of PandaData's
+  running bar repeats yesterday's close even on an ex-date (560720.SH on 2026-12-25:
+  1.036, the reference price was 1.027), and its ETF dividends come out in the evening.
+  It is the only thing an ETF run asks Sina, it needs no AKShare, and the message
+  says so. Without the quote the run is `stale`.
+
+The ratio matched PandaData's factor within 1.3e-5 on all seven ex-dates of the
+rotation ETFs since 2023. Schedule the job at `["14:51", "14:53", "14:55"]`: until
+every symbol's 14:50 bar and every fund's previous close are there the run is
+`stale` and the next time retries, and the last time alerts. PandaData has a bar
+for every minute, so its 14:50 bar is waited for. Sina has none for a minute
+without trades (510170.SH had 82 such minutes on 2026-11-23, 14:50 among them), so
+there the close is the last trade at or before 14:50 once a later bar is out or
+two minutes have passed (five for futures). A stock or fund with no trade today
+keeps the previous close with no volume, as PandaData's bar of such a day does,
+and the message lists it. The matching backtest trades at the signal day's close
+(`trade_at="close", signal_lag=0`). With `--capital --account` a futures daily job
+also trades its target, the same way as a minute bar (below).
 
 A workflow loads its data and computes the full target table, and `daily_main`
 hands it to `run_live` (see the Python API). One run of a trade date ends as one of:
@@ -181,29 +193,57 @@ hands it to `run_live` (see the Python API). One run of a trade date ends as one
 | `not_trading_day` | PandaData's calendar says the date is closed; nothing is fetched. | 0 |
 | `unchanged` / `sent` / `already_sent` | The day is finished; later runs skip it (`done`). | 0 |
 | `preview` | No `--write`: nothing sent or logged. | 0 |
-| `stale` | Today's 14:50 bars, or weights for the date, are not there yet; the next time retries. | 3 |
+| `stale` | Today's 14:50 bars, a fund's previous close, or weights for the date are not there yet, or PandaData did not answer in time; the next time retries. | 3 |
 | `partial` / `failed` | Some channels failed; the next time retries only those. | 4 |
 | `error` | Loading or computing raised. | 1 |
 | `test_sent` / `test_partial` / `test_failed` | `--test --write`: the marked test message reached all, some, or no channels. | 0 / 4 / 4 |
 
-## Today's bars: Sina or TqSdk
+## Today's bars: PandaData, Sina or TqSdk
 
-During the session today's bars come from one of two sources, Sina by default:
+During the session each symbol's bars of today come from the default source of its
+kind, written in one place, `DEFAULT_SOURCES` in `skills/ingest/intraday.py`:
 
-| `intraday_source` | What | Covers | Bar used after its end |
-|---|---|---|---|
-| `akshare` (default) | Sina's bars through AKShare | stocks, funds, futures | 40 s (`bar_delay_seconds`) |
-| `tqsdk` | bars built from TqSdk's ticks | futures only | 3 s |
+| Kind | Default | Can also use |
+|---|---|---|
+| stocks | `pandadata` | `akshare` |
+| ETFs | `pandadata` | `akshare` |
+| LOFs (and REITs, closed-end funds) | `akshare` (Sina) | none: PandaData has no intraday bars of them |
+| futures | `pandadata` | `akshare`, `tqsdk` |
 
-Choose it per job with `--intraday-source tqsdk` in the job's `args` (refresh
-and bar runs get the same args), or in the workflow: `LiveSpec(...,
-intraday_source="tqsdk")` for a minute strategy, `load_daily_bars(...,
-source="tqsdk")` for a daily one. The flag wins over the workflow; without
-either, Sina. Stocks and funds always come from Sina, so a daily strategy that
-mixes them with futures takes only its futures from TqSdk, and a minute strategy
-of stocks or funds refuses `tqsdk`.
+ETFs and LOFs are told apart by code: Shanghai 51, 52, 53, 55, 56, 58 and Shenzhen 15
+are ETFs; Shanghai 50 and Shenzhen 16 and 18 are the others. A source that fails is
+never replaced by another: the run is `stale` or `source_error`, retried and alerted
+as below.
 
-Why TqSdk: measured on RB2701 on 2026-11-23 and 11-24, Sina's 5-minute bars first
+| Source | What | Bar used after its end (`bar_delay_seconds`) |
+|---|---|---|
+| `pandadata` | PandaData's minute bars | 5 s |
+| `akshare` | Sina's bars through AKShare | 40 s |
+| `tqsdk` | bars built from TqSdk's ticks | 3 s |
+
+Choose another source per job with `--intraday-source` in the job's `args`
+(refresh and bar runs get the same args), or in the workflow: `LiveSpec(...,
+intraday_source=...)` for a minute strategy, `load_daily_bars(..., source=...)`
+for a daily one. The flag wins over the workflow. One name applies to every
+symbol, and a symbol that source does not cover is an error (a LOF with
+`pandadata`, a stock with `tqsdk`). To change some kinds only, name them:
+`--intraday-source etf=akshare,future=tqsdk`; the rest keep their default. A
+minute strategy with several sources waits as long as its slowest one.
+
+Why 5 seconds for PandaData: measured on 2026-12-25 on 35 stocks, ETFs and
+futures, new 1-minute and 5-minute bars were there 1 to 9 seconds after their end,
+half of them within 4, polling included, and none of 577 changed in the minutes
+after. It only posts finished bars, so a bar that is there is final; one that is
+not makes the run `stale` and the next check asks again. Now and then PandaData
+leaves a request unanswered, and the SDK alone would wait up to 5000 seconds: a
+live run gives a request 15 seconds and sends it up to three times. A run that
+still gets no answer is `stale`, says so, and is retried and alerted like any late
+data.
+
+PandaData serves `1m`, `5m`, `15m` and `60m`. There is no `30m` strategy, whatever the
+source, because its history would have to come from PandaData too.
+
+TqSdk against Sina: measured on RB2701 on 2026-11-23 and 11-24, Sina's 5-minute bars first
 appeared 173 seconds after their end in the median and 323 at most, and kept
 changing for up to 813 seconds; three bars of 11-24 (11:00, 11:05, 11:30) missed
 their deadline. A bar built from TqSdk's ticks is final as soon as the next tick
@@ -221,7 +261,7 @@ market) counts as finished 3 seconds after its end by the local clock.
 
 ## Minute-level strategies
 
-A minute-level job has `"frequency": "5m"` (or `1m`, `15m`, `30m`, `60m`) in
+A minute-level job has `"frequency": "5m"` (or `1m`, `15m`, `60m`) in
 the schedule; its workflow declares a `LiveSpec` (instruments, bar interval,
 warm-up bars, price adjustment). Each trading day runs in two parts:
 
@@ -236,25 +276,26 @@ warm-up bars, price adjustment). Each trading day runs in two parts:
    once when it starts.
 2. **Bars** during the session: every 10 seconds `serve` starts
    `python -m <module> --bar <end time> --write` for the oldest bar that is due,
-   `bar_delay_seconds` (default 40 for Sina, 3 for TqSdk) after the bar ends and until
-   `deadline_seconds` (default one bar plus the delay, when the next bar becomes
+   `bar_delay_seconds` (default 5 for PandaData, 40 for Sina, 3 for TqSdk) after the
+   bar ends and until `deadline_seconds` (default one bar plus the delay, when the
+   next bar becomes
    due). The delay is there because Sina keeps revising a bar for 10–30 seconds
    after it closes (up to 80 seconds for the first bars after the open, measured
    2026-11-23); what slips through is caught by the next refresh's
    reconciliation. A `--bar` process may run one bar at most (five minutes for
    bars of five minutes or longer). The run fetches today's finished bars
-   from the intraday source, recomputes the whole target table on the stored
+   from each symbol's source, recomputes the whole target table on the stored
    window, and pushes the bar's row if it changed.
 
-The next refresh compares the intraday bars of the finished day with
-PandaData's, recomputes that day's bars, and alerts `reconcile` for every bar
+The next refresh compares the bars fetched during the finished day, PandaData's own
+included, with the ones PandaData serves after the close, recomputes that day's bars, and alerts `reconcile` for every bar
 whose target would have been different.
 
 | Bar status | Meaning | Exit |
 |------------|---------|------|
 | `sent` / `unchanged` / `already_sent` | The bar is finished. | 0 |
 | `preview` | No `--write`: nothing sent or logged. | 0 |
-| `stale` | The intraday source has no bar at that time yet; the next tick retries. | 3 |
+| `stale` | The intraday source has no bar at that time yet, or PandaData did not answer in time; the next tick retries. | 3 |
 | `source_error` | The intraday source failed for a symbol without that bar; retried. | 3 |
 | `not_ready` | No refresh for the trading day yet. | 3 |
 | `missed` | Past the deadline; skipped. | 0 |
@@ -406,7 +447,8 @@ percent, and percent signal ids are what they always were.
   the last refresh prepared: contracts, factors, sessions, bar end times,
   halted symbols), its bars in
   `data/live/<strategy-id>/market/<frequency>/<symbol>.parquet` with a `source`
-  column (`pandadata`, `akshare_sina`, `tqsdk_tick` or `tqsdk_kline`), and the
+  column (`pandadata` for history; `pandadata_intraday`, `akshare_sina`,
+  `tqsdk_tick` or `tqsdk_kline` for bars fetched during the session), and the
   reconciliation of each day in
   `data/live/<strategy-id>/reconcile/<date>.bars.json` and `.signals.json`.
 - A workflow keeps its own downloaded bars under
@@ -453,18 +495,20 @@ percent, and percent signal ids are what they always were.
   alerts once per trade date.
 - A futures night session belongs to the next trading day, and there is none
   before a trading day that follows a holiday. A session whose length is not a
-  whole number of bars is refused (rebar's 09:00-10:15 rules out 30m and 60m).
+  whole number of bars is refused (rebar's 09:00-10:15 rules out 60m).
 - One minute strategy trades either futures or stocks and funds. Futures are
   never adjusted. Stock and fund signals use backward-adjusted prices by
   default (`adjust="post"`): history is PandaData's raw minute bars times each
-  day's post/raw daily close ratio, and today's Sina bars are raw prices times
+  day's post/raw daily close ratio, and today's bars are raw prices times
   the factor known before the open. A stock whose ex-date is today without a
   published factor is halted for the day: its last delivered weight is kept,
   the message says so, and `halted` alerts. Sizing always uses raw prices.
-- Sina is a free source without a service guarantee; the `reconcile` alert is
-  how differences from PandaData show up. Keep the live store separate from the
-  research store: minute strategies never write `data/market/`.
-- Sina's futures bars are late now and then and count volume differently. On
+- The `reconcile` alert is how differences between the session's bars and PandaData's
+  bars after the close show up. Sina is a free source without a service guarantee.
+  Keep the live store separate from the research store: minute strategies never write
+  `data/market/`.
+- When you choose Sina for futures, its bars are late now and then and count volume
+  differently. On
   2026-11-23 most rebar 5-minute bars were there 46–54 seconds after their end,
   but the 14:10 bar 2.5 minutes and the 15:00 bar 4.5 minutes after; the day's
   closes matched PandaData's on all but 2 of 69 bars (at most 1 yuan apart), while

@@ -78,7 +78,7 @@ class JobConfig(BaseModel):
         "mon-fri", description="APScheduler day_of_week; holidays are skipped by the workflow."
     )
     args: list[str] = Field(default_factory=list, description="Extra workflow arguments.")
-    frequency: Literal["1d", "1m", "5m", "15m", "30m", "60m"] = Field(
+    frequency: Literal["1d", "1m", "5m", "15m", "60m"] = Field(
         "1d",
         description="1d runs the workflow at each time; a minute interval runs --refresh at "
         "each time and one --bar process per ready bar.",
@@ -546,10 +546,12 @@ def tick(
         if bar.missed(now):
             seen.add(label)
             if write:
+                waited = entry.get("detail")
+                reason = f"最后一次没有运行成功的原因：{waited}" if waited else ""
                 runs.record(
                     bar.eob,
                     "missed",
-                    "调度没有在截止时刻前处理这根 K 线",
+                    reason or "调度没有在截止时刻前处理这根 K 线",
                     trade_date=bar.trading_date,
                 )
                 if runs.claim_alert(bar.trading_date, "missed"):
@@ -557,7 +559,8 @@ def tick(
                         job.strategy_id,
                         bar.trading_date,
                         "missed",
-                        f"K 线：{label}\n到截止时刻仍没有处理这根 K 线，已跳过。",
+                        f"K 线：{label}\n到截止时刻仍没有处理这根 K 线，已跳过。"
+                        + (f"\n{reason}" if reason else ""),
                     )
             attempts.append(Attempt(job.strategy_id, label, True, "missed"))
             continue

@@ -1,6 +1,6 @@
 ---
 name: ingest
-description: Download stock, index, futures, listed-fund and ETF, HK and US bars, adjustment factors, reference data, ETF creation and redemption data, and futures ticks from PandaData with `uv run qs ingest ...`, store bars locally, and fetch today's intraday minute bars while the market is open, from Sina through AKShare or, for futures, built from TqSdk ticks.
+description: Download stock, index, futures, listed-fund and ETF, HK and US bars, adjustment factors, reference data, ETF creation and redemption data, and futures ticks from PandaData with `uv run qs ingest ...`, store bars locally, and fetch today's intraday minute bars while the market is open, from PandaData (LOFs from Sina through AKShare; Sina or TqSdk ticks on request).
 ---
 
 # Ingest
@@ -12,10 +12,10 @@ Use the `uv run qs ingest` commands below; data tasks do not require reading
 
 ## Prerequisites
 
-- Install the SDK with `uv sync --extra panda_data`. `ingest intraday` needs
-  `uv sync --extra akshare` instead (Python 3.11.5 or later) and no account;
-  with `--source tqsdk` it needs `uv sync --extra tqsdk` and a Shinny account in
-  `.env` (`TQ_USERNAME`, `TQ_PASSWORD`).
+- Install the SDK with `uv sync --extra panda_data`. `ingest intraday` also needs
+  `uv sync --extra akshare` (Python 3.11.5 or later) for LOFs or `--source akshare`,
+  and `uv sync --extra tqsdk` with a Shinny account in `.env` (`TQ_USERNAME`,
+  `TQ_PASSWORD`) for `--source tqsdk`.
 - Set `PANDA_DATA_USERNAME` and `PANDA_DATA_PASSWORD` in the environment or
   `.env`. Credentials are never passed as command flags.
 
@@ -29,8 +29,7 @@ Use the `uv run qs ingest` commands below; data tasks do not require reading
 - Download futures tick data.
 - Get every actual contract a futures product held as dominant, with the
   dominant table, for lots backtests that roll on real contracts (`contracts`).
-- Get today's finished minute bars during the session (`intraday`), which
-  PandaData only publishes after the close.
+- Get today's finished minute bars during the session (`intraday`).
 
 ## Workflow
 
@@ -94,15 +93,24 @@ uv run qs ingest intraday --symbols 000001.SZ,510300.SH,RB2701.SHF --freq 5m \
   HK and US are daily only. `--adjust pre|post` applies to stock bars and daily
   fund bars. The provider caps the rows of one minute request: split long
   ranges across runs.
-- PandaData publishes daily and minute bars once a day after the close (each
-  endpoint page lists its update window, for example stock minute bars
-  15:57-16:17 and futures minute bars 16:41-17:01); they are not an intraday feed.
-- `intraday` takes today's bars from Sina through AKShare: unadjusted, labelled
-  by end time, only bars that have finished (the bar still forming and Sina's
-  placeholder for the next session are dropped). Pass actual contracts, not
-  `RB_DOMINANT.SHF`. Sina keeps only recent bars and has no service guarantee:
-  use it for the current session and PandaData for history. One failing symbol
-  is a warning; the command fails only when no symbol returned bars.
+- PandaData serves the running trading day while the market is open: on 2026-12-25 the
+  minute bars of stocks, ETFs and futures were there a few seconds after they ended, and
+  the daily bar of today's date kept moving. Until the day is published after the close,
+  that daily bar's `pre_close` is yesterday's close even on an ex-date, so do not derive
+  adjustments from it.
+- `intraday` returns the running trading day's finished bars, unadjusted and labelled
+  by end time. Stocks, ETFs and futures come from PandaData, LOFs (and REITs and
+  closed-end funds, which PandaData has no intraday bars of) from Sina. `--source`
+  takes `pandadata`, `akshare` or `tqsdk` for every symbol, or kinds such as
+  `etf=akshare,future=tqsdk`; a source that does not cover a symbol is refused, and one
+  that fails is never replaced by another. Pass actual contracts, not
+  `RB_DOMINANT.SHF`.
+- From PandaData, `intraday` has no `30m`, no Beijing stocks, and for indexes only `1m`,
+  which needs a permission of its own. Use `--source akshare` for those.
+- `--source akshare` returns Sina's recent bars, of earlier days too (the bar still
+  forming and Sina's placeholder for the next session are dropped), without a service
+  guarantee. One failing symbol is a warning; the command fails only when no symbol
+  returned bars.
 - `intraday --source tqsdk` builds futures bars from TqSdk's ticks with
   PandaData's minute boundaries (the tick stamped exactly on the minute starts the
   next bar; a trading day's first bar holds the opening auction). On RB2701 they
@@ -146,7 +154,7 @@ Before using a command, run it with `--help` to see its options and defaults. `u
 |---|---|---|
 | `uv run qs ingest bars` | Fetch stock, index, future, fund, HK or US bars; optionally store them. | network, writes-output, writes-store |
 | `uv run qs ingest contracts` | Fetch the dominant contract table of futures products and every contract it names (daily and minute bars, through each roll day); store them with --write. | network, writes-store |
-| `uv run qs ingest intraday` | Fetch today's finished intraday bars (unadjusted): Sina through AKShare, or futures built from TqSdk ticks with --source tqsdk. | network, writes-output |
+| `uv run qs ingest intraday` | Fetch today's finished intraday bars (unadjusted) from PandaData (LOFs from Sina); --source picks Sina or TqSdk instead. | network, writes-output |
 | `uv run qs ingest adj-factor` | Fetch stock adjustment-factor events; optionally store them per symbol. | network, writes-output, writes-store |
 | `uv run qs ingest ref stock-detail` | Fetch stock basic information (get_stock_detail). | network, writes-output |
 | `uv run qs ingest ref fund-detail` | Fetch fund and ETF metadata (get_fund_detail). | network, writes-output |

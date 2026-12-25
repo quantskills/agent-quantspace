@@ -1,4 +1,4 @@
-"""The 5-minute rebar MA-cross live workflow, run offline on fake PandaData and Sina."""
+"""The 5-minute rebar MA-cross live workflow, run offline on a fake PandaData, the only source it asks."""
 
 from __future__ import annotations
 
@@ -12,18 +12,17 @@ import pytest
 from skills.live_trade.workflow import replay_mismatches
 from strategies.time_series.rules import ma_golden_death_cross_weights
 from strategies.time_series.workflows import live_rb_ma_cross_5m as workflow
-from tests.skills.live_trade.fakes import FakePandaData, FakeSina
+from tests.skills.live_trade.fakes import FakePandaData, forbid_other_sources
 
 
 @pytest.fixture
 def offline(monkeypatch):
     import skills.ingest
-    import skills.ingest.akshare_bars
 
-    sina = FakeSina()
-    monkeypatch.setattr(skills.ingest, "PandaDataClient", FakePandaData)
-    monkeypatch.setattr(skills.ingest.akshare_bars, "_load_akshare", lambda: sina)
-    return sina
+    fake = FakePandaData()
+    forbid_other_sources(monkeypatch)
+    monkeypatch.setattr(skills.ingest, "PandaDataClient", lambda: fake)
+    return fake
 
 
 def _main(capsys, *argv) -> tuple[int, dict]:
@@ -45,7 +44,7 @@ def test_refresh_then_a_bar_previews_the_backtest_rule(tmp_path, offline, capsys
     assert refreshed["trade_date"] == "2026-11-23" and refreshed["bars_today"] == 69
     assert refreshed["contracts"] == {"RB_DOMINANT.SHF": "RB2701.SHF"}
 
-    offline.add("RB2701", (datetime(2026, 11, 20, 21, 5), 3100.0))  # lifts the 12-bar MA
+    offline.add("RB2701.SHF", (datetime(2026, 11, 20, 21, 5), 3100.0))  # lifts the 12-bar MA
     code, bar = _main(
         capsys, "--bar", "2026-11-20T21:05:00", "--now", "2026-11-20T21:05:25", "--data-root", root
     )

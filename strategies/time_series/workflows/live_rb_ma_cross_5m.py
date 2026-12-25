@@ -2,8 +2,8 @@
 
 The target function is the backtest's ``ma_golden_death_cross_weights`` on
 ``RB_DOMINANT.SHF`` 5-minute bars: long while the 12-bar MA is above the 48-bar MA, flat
-otherwise. History comes from PandaData; during the session today's bars come from Sina
-through AKShare. Run by ``qs live-trade serve`` (``frequency: "5m"``) or by hand::
+otherwise. History comes from PandaData; during the session today's bars do too
+(``--intraday-source tqsdk`` or ``akshare`` picks another source). Run by ``qs live-trade serve`` (``frequency: "5m"``) or by hand::
 
     uv run python -m strategies.time_series.workflows.live_rb_ma_cross_5m --refresh
     uv run python -m strategies.time_series.workflows.live_rb_ma_cross_5m --bar 2026-11-23T09:05:00

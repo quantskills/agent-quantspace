@@ -39,13 +39,14 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from skills.backtest.units import check_unit
+from skills.ingest.intraday import parse_choice
 
 from .daily import CUTOFF, DAY_CLOSE, INTRADAY_SOURCE
 from .feeds import MinuteFeed
 from .minute import Compute, refresh_day, run_bar
 from .runner import DataNotReady, Delivery, LiveInputs, run_live
 from .scheduler import DEFAULT_TIMEZONE
-from .spec import INTRADAY_SOURCES, LiveSpec
+from .spec import LiveSpec
 
 # ``load(client, trade_date, market_dir)`` returns a daily workflow's full target table; it
 # saves what it downloaded under ``market_dir`` when that is not None.
@@ -92,15 +93,20 @@ def workflow_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--intraday-source",
-        choices=INTRADAY_SOURCES,
         default=None,
-        help="Where today's bars of futures come from: akshare (Sina) or tqsdk (built from "
-        "TqSdk ticks; needs TQ_USERNAME and TQ_PASSWORD). Default: what the strategy "
-        "declares, else akshare. Stocks and funds always use akshare.",
+        help="Where today's bars come from: pandadata, akshare (Sina) or tqsdk (futures only; "
+        "needs TQ_USERNAME and TQ_PASSWORD), for every symbol, or by kind such as "
+        "etf=akshare,future=tqsdk (kinds: stock, etf, lof, future). Default: what the "
+        "strategy declares, else pandadata for stocks, ETFs and futures and akshare for LOFs, "
+        "which PandaData has no intraday bars of. A failing source is never replaced.",
     )
     args = parser.parse_args(argv)
     if args.max_lots is not None and args.max_lots < 1:
         parser.error("--max-lots must be at least 1")
+    try:
+        parse_choice(args.intraday_source)
+    except ValueError as exc:
+        parser.error(f"--intraday-source: {exc}")
     zone = ZoneInfo(DEFAULT_TIMEZONE)
     args.bar = datetime.fromisoformat(args.bar) if args.bar else None
     args.now = (
@@ -174,7 +180,8 @@ def daily_main(
     (:func:`latest_inputs`). ``load`` gets a PandaData client, the trade date, and
     ``<data_root>/live/<strategy_id>/market`` to keep its download with ``--write`` (None
     for previews and tests); it raises :class:`~skills.live_trade.runner.DataNotReady`
-    while the day's data is not there, which makes the run ``stale``. The rest is
+    while the day's data is not there, which makes the run ``stale``, as does a PandaData
+    request without an answer in time. The rest is
     :func:`~skills.live_trade.runner.run_live`. With ``--write``, ``--capital`` and
     ``--account`` a futures strategy also trades its target on that SimNow account through
     the PandaAI client CLI, capped by ``--max-lots``, but only from the cut-off to the end
@@ -196,10 +203,10 @@ def daily_main(
 
 
 def _daily_run(strategy_id: str, load: DailyLoad, args: argparse.Namespace, unit: str) -> int:
-    from skills.ingest import PandaDataClient
+    from skills.ingest.panda_bars import live_client
     from skills.store.workspace import resolve_workspace_paths
 
-    client = PandaDataClient()
+    client = live_client()
     root = resolve_workspace_paths(data_root=args.data_root).data_root
     market_dir = root / "live" / strategy_id / "market" if args.write and not args.test else None
     trading, calendar_error = True, None
@@ -210,11 +217,14 @@ def _daily_run(strategy_id: str, load: DailyLoad, args: argparse.Namespace, unit
             calendar_error = exc
 
     def inputs() -> LiveInputs:
-        if calendar_error is not None:
-            raise calendar_error
-        if args.test:
-            return latest_inputs(load, PandaDataClient, args.date)
-        return load_with_relogin(load, PandaDataClient, args.date, market_dir)
+        try:
+            if calendar_error is not None:
+                raise calendar_error
+            if args.test:
+                return latest_inputs(load, live_client, args.date)
+            return load_with_relogin(load, live_client, args.date, market_dir)
+        except TimeoutError as exc:  # a silent server is late data: the next run asks again
+            raise DataNotReady(f"PandaData 没有按时回应：{exc}") from exc
 
     execute, closed = None, ""
     if args.account and not args.test:
@@ -281,7 +291,7 @@ def minute_main(spec: LiveSpec, compute: Compute, argv: Sequence[str] | None = N
     message. With ``--write``, ``--capital`` and ``--account`` a futures bar also trades the
     target on that SimNow account through the PandaAI client CLI. No mode exits 2.
     """
-    from skills.ingest import PandaDataClient
+    from skills.ingest.panda_bars import live_client
 
     args = workflow_arguments(argv)
     if args.intraday_source:
@@ -290,7 +300,7 @@ def minute_main(spec: LiveSpec, compute: Compute, argv: Sequence[str] | None = N
         except ValueError as exc:
             print(f"--intraday-source {args.intraday_source}: {exc}", file=sys.stderr)
             return 2
-    feed = MinuteFeed(spec, PandaDataClient(), data_root=args.data_root)
+    feed = MinuteFeed(spec, live_client(), data_root=args.data_root)
     if args.refresh:
         refreshed = refresh_day(
             spec, feed, compute, now=args.now, write=args.write, data_root=args.data_root

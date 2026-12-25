@@ -302,7 +302,7 @@ def test_the_intraday_source_can_be_chosen_per_run(tmp_path, calendar, capsys):
     argv = ["--date", "2026-11-20", "--data-root", str(tmp_path)]
     assert daily_main("demo", load, [*argv, "--intraday-source", "tqsdk"]) == 0
     assert daily_main("demo", load, argv) == 0
-    assert seen == ["tqsdk", "akshare"]
+    assert seen == ["tqsdk", None]
     capsys.readouterr()
     with pytest.raises(SystemExit):
         workflow_arguments(["--intraday-source", "wind"])
@@ -313,7 +313,7 @@ def test_tqsdk_is_refused_for_a_minute_strategy_of_funds(tmp_path, sina, capsys)
 
     argv = ["--refresh", "--intraday-source", "tqsdk", "--data-root", str(tmp_path)]
     assert minute_main(EQUITY_SPEC, _above_3000, argv) == 2
-    assert "futures only" in capsys.readouterr().err
+    assert "tqsdk has no intraday bars of" in capsys.readouterr().err
 
 
 def test_a_minute_refresh_with_tqsdk_uses_its_shorter_delay(tmp_path, sina, capsys):
@@ -450,3 +450,57 @@ def test_the_report_is_utf8_even_on_a_gbk_pipe(monkeypatch):
     assert _emit({"detail": "已撤单 ✓"}, 3) == 3
     sys.stdout.flush()
     assert json.loads(raw.getvalue().decode("utf-8")) == {"detail": "已撤单 ✓"}
+
+
+HUNG = """
+import sys, threading
+sys.path.insert(0, {root!r})
+import skills.ingest.panda_bars as panda_bars
+from skills.ingest.panda_data import PandaDataClient
+from skills.live_trade.workflow import daily_main, minute_main
+from tests.skills.live_trade.fakes import RB_PANDA_SPEC, FakePandaData
+
+class Sdk:
+    def init_token(self, **kwargs):
+        pass
+
+    def __getattr__(self, name):  # connected, but never answers
+        return lambda **kwargs: threading.Event().wait()
+
+if {kind!r} == "minute":  # the refresh went through before the server fell silent
+    import skills.ingest
+    client, skills.ingest.PandaDataClient = skills.ingest.PandaDataClient, FakePandaData
+    minute_main(RB_PANDA_SPEC, None, ["--refresh", "--now", "2026-11-20T18:00:00", *{options!r}])
+    skills.ingest.PandaDataClient = client
+    print("REFRESHED")
+panda_bars.LIVE_REQUEST_SECONDS = 0.2
+PandaDataClient._sdk = lambda self: Sdk()
+PandaDataClient.__init__.__defaults__ = ("user", "password")
+if {kind!r} == "daily":
+    sys.exit(daily_main("demo", None, ["--date", "2026-11-23", *{options!r}]))
+bar = ["--bar", "2026-11-20T21:05:00", "--now", "2026-11-20T21:05:06"]
+sys.exit(minute_main(RB_PANDA_SPEC, None, [*bar, *{options!r}]))
+"""
+
+
+@pytest.mark.parametrize("kind", ["daily", "minute"])
+def test_a_request_that_never_returns_ends_the_run_in_time(tmp_path, kind):
+    """The workflow process gives up, says why and exits while the request still hangs."""
+    import subprocess
+    import sys
+
+    from skills.live_trade.scheduler import REPOSITORY_ROOT
+
+    options = ["--data-root", str(tmp_path)]
+    done = subprocess.run(
+        [sys.executable, "-c", HUNG.format(root=str(REPOSITORY_ROOT), kind=kind, options=options)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+
+    assert done.returncode == 3, done.stderr
+    report = json.loads(done.stdout.rpartition("REFRESHED")[2])
+    assert report["status"] == "stale"
+    assert "PandaData 没有按时回应" in report["detail"] and "asked 3 times" in report["detail"]

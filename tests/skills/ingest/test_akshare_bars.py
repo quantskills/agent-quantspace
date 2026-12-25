@@ -167,7 +167,7 @@ def fake_akshare(monkeypatch, tmp_path):
 
     real = module.fetch_intraday_bars
     monkeypatch.setattr(
-        module, "fetch_intraday_bars", lambda *args, **kwargs: real(*args, now=NOW, **kwargs)
+        module, "fetch_intraday_bars", lambda *args, **kwargs: real(*args, **{**kwargs, "now": NOW})
     )
     return fake
 
@@ -180,21 +180,29 @@ def run(capsys, *argv):
 def test_cli_writes_the_table_and_summarizes_each_symbol(capsys, fake_akshare, tmp_path):
     output = tmp_path / "out" / "bars.parquet"
     code, response = run(
-        capsys, "--symbols", "RB2701.SHF,000001.SZ", "--pause", "0", "--output", str(output)
+        capsys,
+        "--symbols",
+        "RB2701.SHF,000001.SZ",
+        "--source",
+        "akshare",
+        "--pause",
+        "0",
+        "--output",
+        str(output),
     )
     assert code == 0 and response["ok"]
     data = response["data"]
     assert data["source"] == SOURCE and data["frequency"] == "5m"
     assert data["rows"] == 4 and data["output"] == str(output)
     summary = {item["symbol"]: item for item in data["symbols"]}
-    assert summary["RB2701.SHF"]["sina_code"] == "RB2701"
+    assert summary["RB2701.SHF"]["code"] == "RB2701"
     assert summary["RB2701.SHF"]["last"] == "2026-11-20 23:00:00"
     written = pd.read_parquet(output)
     assert list(written.columns) == COLUMNS and len(written) == 4
 
 
 def test_cli_refuses_continuous_contracts_before_any_request(capsys, fake_akshare):
-    code, response = run(capsys, "--symbols", "RB_DOMINANT.SHF")
+    code, response = run(capsys, "--symbols", "RB_DOMINANT.SHF", "--source", "akshare")
     assert code != 0 and response["error"]["code"] == "INVALID_INPUT"
     assert fake_akshare.calls == []
 
@@ -202,7 +210,7 @@ def test_cli_refuses_continuous_contracts_before_any_request(capsys, fake_akshar
 def test_cli_fails_when_no_symbol_returns_bars(capsys, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "akshare", FakeAkshare(failing={"RB2701"}))
     monkeypatch.setenv("QUANTSPACE_DATA_ROOT", str(tmp_path / "data"))
-    code, response = run(capsys, "--symbols", "RB2701.SHF", "--pause", "0")
+    code, response = run(capsys, "--symbols", "RB2701.SHF", "--source", "akshare", "--pause", "0")
     assert code == 4 and response["error"]["code"] == "UPSTREAM_ERROR"
     assert "RB2701.SHF" in response["error"]["message"]
 
@@ -217,7 +225,9 @@ def test_cli_can_take_futures_from_tqsdk(capsys, monkeypatch, tmp_path):
     monkeypatch.setattr(
         tq_module,
         "fetch_tq_bars",
-        lambda *args, **kwargs: real(*args, now=at(14, 6, 5.0), connector=lambda: tq, **kwargs),
+        lambda *args, **kwargs: real(
+            *args, **{**kwargs, "now": at(14, 6, 5.0), "connector": lambda: tq}
+        ),
     )
     monkeypatch.setenv("QUANTSPACE_DATA_ROOT", str(tmp_path / "data"))
 
@@ -227,6 +237,6 @@ def test_cli_can_take_futures_from_tqsdk(capsys, monkeypatch, tmp_path):
     data = response["data"]
     assert (data["source"], data["rows"], data["as_of"]) == ("tqsdk_tick", 3, "2026-11-24T14:06:05")
     (summary,) = data["symbols"]
-    assert summary["sina_code"] is None and summary["tq_code"] == tq_module.tq_code("RB2701.SHF")
+    assert (summary["source"], summary["code"]) == ("tqsdk", tq_module.tq_code("RB2701.SHF"))
     code, response = run(capsys, "--symbols", "000001.SZ", "--source", "tqsdk")
     assert code != 0 and response["error"]["code"] == "INVALID_INPUT"

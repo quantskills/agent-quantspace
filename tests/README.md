@@ -91,7 +91,7 @@ uv run python -m pytest -m "smoke and not research" -rs -q # qs commands only, a
 ## Live checks
 
 `tests/live/` runs `live_trade` against the real sources during trading hours:
-Sina bars, PandaData, the 14:50 daily path, the minute feeds and workflows, and the
+PandaData and Sina bars, the 14:50 daily path, the minute feeds and workflows, and the
 PandaAI client CLI. Like the smoke tests it is skipped unless the `-m` expression
 mentions `live`:
 

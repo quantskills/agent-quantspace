@@ -64,8 +64,8 @@ from skills.ingest import PandaDataClient
 - `get_stock_dividend(start_date, end_date, symbol=None)`: dividend plans with
   `ex_date`, `announcement_date`, `effective_date`, `div_type`.
 - `get_fund_etf_dividend(start_date, end_date, symbol=None)`: ETF dividends; the
-  range must stay within five years and it often returns nothing, so derive ETF
-  factors from `get_fund_daily_post` over `get_fund_daily` instead.
+  range must stay within five years. An ex-date is listed only from that evening on, so
+  derive ETF factors from `get_fund_daily_post` over `get_fund_daily` instead.
 
 **ETF Creation/Redemption**
 
@@ -90,18 +90,41 @@ creation/redemption endpoints.
 `skills.ingest.panda_future_tick` contains offline-testable helpers and CLI
 building blocks for PandaData futures tick downloads.
 
-## Intraday bars from AKShare (Sina)
+## Intraday bars
 
-PandaData publishes minute bars only after the close. During the session,
-`skills.ingest.akshare_bars` fetches today's bars from Sina through AKShare
+`skills.ingest.intraday` decides where today's bars of each symbol come from
+(`DEFAULT_SOURCES` by kind: PandaData, Sina for LOFs) and fetches them:
+
+```python
+from skills.ingest.intraday import fetch_bars, instrument_kind, resolve_sources
+from skills.ingest.panda_bars import live_client
+
+sources = resolve_sources(["600519.SH", "501018.SH"])    # {"600519.SH": "pandadata", "501018.SH": "akshare"}
+resolve_sources(["RB2701.SHF"], "tqsdk")                 # or "etf=akshare,future=tqsdk"
+result = fetch_bars(sources, "5m", client=live_client())
+result.bars      # symbol, eob, open, high, low, close, volume, amount, open_interest, source
+result.errors    # {symbol: message} for symbols that failed; others still return
+instrument_kind("159915.SZ")   # "etf"; also stock, lof, future, index
+```
+
+- `resolve_sources` raises `ValueError` when the named source does not cover a symbol.
+  A failing source is never replaced by another.
+- `skills.ingest.panda_bars.fetch_panda_bars(symbols, frequency, now=None,
+  trading_date=None, client=None)` asks PandaData for one trading day (default: the
+  running one, a night session's next day included) and drops bars that end after `now`.
+  `source` is `pandadata_intraday`. PandaData has a bar for every minute, with volume 0
+  when nobody traded. A symbol without bars yet is absent, not an error.
+- `live_client()` is a `PandaDataClient` whose `request_seconds` is set: a request that
+  gets no answer in 15 seconds is sent again, three times in all. The SDK alone may wait
+  5000 seconds.
+
+`skills.ingest.akshare_bars` fetches bars from Sina through AKShare
 (`uv sync --extra akshare`, Python 3.11.5 or later):
 
 ```python
 from skills.ingest.akshare_bars import fetch_intraday_bars, sina_code
 
 result = fetch_intraday_bars(["000001.SZ", "RB2701.SHF"], "5m", pause=1.0)
-result.bars      # symbol, eob, open, high, low, close, volume, amount, open_interest, source
-result.errors    # {symbol: message} for symbols that failed; others still return
 sina_code("CF2701.CZC")   # ("future", "CF2701")
 ```
 

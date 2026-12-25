@@ -15,9 +15,11 @@ from strategies.cross_sectional.asset_class_rotation import ASSET_CLASS_ETF_SYMB
 from strategies.cross_sectional.workflows import live_asset_class_rotation as workflow
 from tests.skills.live_trade.fakes import FakeSina
 
+LOFS = ("501018.SH", "164824.SZ")
+
 
 class FakeClient:
-    """PandaData daily fund bars; ``sina()`` serves each day's close as its 14:50 bar."""
+    """PandaData fund bars, each day's close its 14:50 bar; ``sina()`` serves the LOFs'."""
 
     def __init__(self, days: int = 260):
         self.dates = pd.bdate_range("2025-11-03", periods=days)
@@ -28,6 +30,8 @@ class FakeClient:
         raw = self._bars("19000101", "29991231", 1.0)
         for row in raw.itertuples():
             day = pd.Timestamp(row.date)
+            if row.symbol not in LOFS:
+                continue
             code = ("sh" if row.symbol.endswith(".SH") else "sz") + row.symbol[:6]
             sina.add(code, (day.replace(hour=14, minute=50).to_pydatetime(), row.close))
         return sina
@@ -50,6 +54,7 @@ class FakeClient:
                             "close": close * scale,
                             "volume": 1e6,
                             "pre_close": pre * scale,
+                            "cum_adj_factor": 3.0,
                         }
                     )
         return pd.DataFrame(rows)
@@ -61,6 +66,12 @@ class FakeClient:
     def get_fund_daily(self, start, end, *, symbol):
         self.calls.append(("raw", start, end))
         return self._bars(start, end, 1.0)
+
+    def fetch_market_min_data(self, symbols, start, end, *, symbol_type, frequency):
+        self.calls.append(("minute", tuple(symbols), symbol_type, frequency))
+        raw = self._bars(start, end, 1.0)
+        raw = raw[raw["symbol"].isin(symbols) & ~raw["symbol"].isin(LOFS)]
+        return raw.assign(datetime=pd.to_datetime(raw["date"]) + pd.Timedelta("14:50:00"))
 
     def get_trade_cal(self, start, end):
         days = pd.date_range(start, end)
@@ -74,7 +85,7 @@ class FakeClient:
 
 @pytest.fixture
 def client(monkeypatch):
-    """A fake client whose 14:50 bars Sina serves through AKShare."""
+    """A fake client; Sina serves the 14:50 bars of the two LOFs through AKShare."""
     fake = FakeClient()
     sina = fake.sina()
     monkeypatch.setattr("skills.ingest.akshare_bars._load_akshare", lambda: sina)
@@ -88,10 +99,13 @@ def test_load_inputs_takes_history_to_yesterday_and_today_at_1450(tmp_path, clie
 
     assert inputs.weights.index[-1].date() == trade_date
     # History up to the day before, plus the day itself for its previous close (published
-    # here, so no Sina quote is needed); today's row is Sina's 14:50 close.
+    # here, so no Sina quote is needed); today's row is the 14:50 close.
     start, before = workflow.HISTORY_START.replace("-", ""), client.dates[199].strftime("%Y%m%d")
     today = client.dates[200].strftime("%Y%m%d")
+    etfs = tuple(symbol for symbol in ASSET_CLASS_ETF_SYMBOLS if symbol not in LOFS)
+    assert len(etfs) == 16
     assert set(client.calls) == {
+        ("minute", etfs, "fund", "1m"),
         ("post", start, before),
         ("raw", start, before),
         ("raw", today, today),
@@ -100,6 +114,7 @@ def test_load_inputs_takes_history_to_yesterday_and_today_at_1450(tmp_path, clie
         client._bars(*[client.dates[200].strftime("%Y%m%d")] * 2, 1.0)["close"].tolist()
     )
     assert "当日收盘价取 14:50" in "\n".join(inputs.notes)
+    assert "（PandaData：16 个标的；新浪：501018.SH、164824.SZ）" in "\n".join(inputs.notes)
     assert list(inputs.weights.columns) == list(ASSET_CLASS_ETF_SYMBOLS)
     assert inputs.weights.iloc[-1].sum() == pytest.approx(1.0)
     # Unadjusted closes size the orders; adjusted closes only drive the signal.

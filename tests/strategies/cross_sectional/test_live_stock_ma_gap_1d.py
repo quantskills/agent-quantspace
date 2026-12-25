@@ -1,4 +1,4 @@
-"""The daily stock MA-gap live workflow at 14:50, offline on fake PandaData and Sina."""
+"""The daily stock MA-gap live workflow at 14:50, offline on a fake PandaData, the only source it asks."""
 
 from __future__ import annotations
 
@@ -9,12 +9,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from skills.ingest.akshare_bars import SinaQuote
 from skills.live_trade.history import daily_closes
 from skills.live_trade.workflow import replay_mismatches
 from strategies.cross_sectional.rules import ma_gap_reversal_weights
 from strategies.cross_sectional.workflows import live_stock_ma_gap_1d as workflow
-from tests.skills.live_trade.fakes import DAYS, FRIDAY, MONDAY, FakePandaData, FakeSina
+from tests.skills.live_trade.fakes import (
+    DAYS,
+    FRIDAY,
+    MONDAY,
+    FakePandaData,
+    forbid_other_sources,
+)
 
 AT = datetime(2026, 11, 23, 14, 50)
 
@@ -33,28 +38,16 @@ def _client() -> FakePandaData:
 
 @pytest.fixture
 def client(monkeypatch):
-    """PandaData, Sina bars ending at 14:50 and Sina quotes, all fake."""
+    """A fake PandaData whose bars end at 14:50; asking anything else fails."""
     import skills.ingest
-    import skills.ingest.akshare_bars
 
     fake = _client()
-    sina = FakeSina()
     for symbol in workflow.SYMBOLS:
-        code = ("sh" if symbol.endswith(".SH") else "sz") + symbol[:6]
         close = fake.daily[(symbol, MONDAY)]
-        sina.add(code, (datetime(2026, 11, 23, 9, 31), close - 0.1), (AT, close))
-
-    def quotes(symbols):
-        found = {
-            symbol: SinaQuote(symbol, fake.daily[(symbol, FRIDAY)], 0.0, 0.0, "2026-11-23", "14:50")
-            for symbol in symbols
-        }
-        return found, {}
-
+        fake.add(symbol, (datetime(2026, 11, 23, 9, 31), close - 0.1), (AT, close))
+    forbid_other_sources(monkeypatch)
     monkeypatch.setattr(skills.ingest, "PandaDataClient", lambda: fake)
-    monkeypatch.setattr(skills.ingest.akshare_bars, "_load_akshare", lambda: sina)
     monkeypatch.setattr("skills.live_trade.daily._now", lambda: datetime(2026, 11, 23, 14, 51))
-    monkeypatch.setattr(skills.ingest.akshare_bars, "fetch_sina_quotes", quotes)
     return fake
 
 
